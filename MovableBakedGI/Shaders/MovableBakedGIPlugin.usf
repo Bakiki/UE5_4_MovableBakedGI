@@ -1,0 +1,348 @@
+#include "/Engine/Private/Common.ush"
+
+static const float MBGI_PI = 3.14159265358979323846;
+
+Texture2D MBGI_SceneDepthZ;
+Texture2D MBGI_GBufferA;
+Texture2D MBGI_GBufferC;
+SamplerState MBGI_PointSampler;
+
+Texture2D MBGI_IrradianceA;
+Texture2D MBGI_DistanceA;
+Texture2D MBGI_IrradianceB;
+Texture2D MBGI_DistanceB;
+SamplerState MBGI_AtlasSampler;
+
+float4 MBGI_Params;                    // x=intensity, y=normal bias cm, z=view bias cm, w=has B
+float4 MBGI_BlendParams;               // x=blend alpha, y=debug mode, z=visibility enabled, w=GBufferC available
+float4 MBGI_ProbeCountsAndMaxDistance; // xyz=probe counts, w=max trace distance cm
+float4 MBGI_IrradianceAtlasInfo;       // x=width, y=height, z=tile outer size, w=oct size
+float4 MBGI_DistanceAtlasInfo;         // x=width, y=height, z=tile outer size, w=oct size
+float4 MBGI_ViewRectMinAndInvSize;
+float4 MBGI_WorldToVolumeRow0;
+float4 MBGI_WorldToVolumeRow1;
+float4 MBGI_WorldToVolumeRow2;
+float4x4 MBGI_ClipToWorld;
+
+
+float4 MBGI_DiagnosticColor;
+
+void MovableBakedGIDiagnosticPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+    OutColor = MBGI_DiagnosticColor;
+}
+
+float3 MBGI_ReconstructWorldPosition(float2 PixelPosition)
+{
+    float2 ViewportUV = (PixelPosition - MBGI_ViewRectMinAndInvSize.xy) * MBGI_ViewRectMinAndInvSize.zw;
+    float DeviceZ = MBGI_SceneDepthZ.Load(int3(int2(PixelPosition), 0)).r;
+    if (DeviceZ <= 0.000001)
+    {
+        return float3(1e8, 1e8, 1e8);
+    }
+
+    float2 ClipXY = float2(ViewportUV.x * 2.0 - 1.0, 1.0 - ViewportUV.y * 2.0);
+    float4 WorldH = mul(float4(ClipXY, DeviceZ, 1.0), MBGI_ClipToWorld);
+    return abs(WorldH.w) > 1e-6 ? WorldH.xyz / WorldH.w : float3(1e8, 1e8, 1e8);
+}
+
+float3 MBGI_ReadWorldNormal(float2 PixelPosition)
+{
+    // Plugin GI receives GBufferA from UE's deferred pass. In UE5.x this buffer carries the world normal.
+    // Use it as the primary path; do not reconstruct normals from ddx/ddy of world position.
+    float3 Encoded = MBGI_GBufferA.Load(int3(int2(PixelPosition), 0)).rgb;
+    float3 N = normalize(Encoded * 2.0 - 1.0);
+    return dot(N, N) > 0.25 ? N : float3(0.0, 0.0, 1.0);
+}
+
+float3 MBGI_WorldToVolumeNDC(float3 WorldPosition)
+{
+    float4 P = float4(WorldPosition, 1.0);
+    return float3(dot(P, MBGI_WorldToVolumeRow0), dot(P, MBGI_WorldToVolumeRow1), dot(P, MBGI_WorldToVolumeRow2));
+}
+
+float3 MBGI_WorldNormalToLocal(float3 WorldNormal)
+{
+    float4 N = float4(WorldNormal, 0.0);
+    float3 LocalNormal = float3(dot(N, MBGI_WorldToVolumeRow0), dot(N, MBGI_WorldToVolumeRow1), dot(N, MBGI_WorldToVolumeRow2));
+    float Len2 = dot(LocalNormal, LocalNormal);
+    return Len2 > 1e-6 ? LocalNormal * rsqrt(Len2) : float3(0.0, 0.0, 1.0);
+}
+
+float3 MBGI_VolumeExtentCmFromWorldToVolume()
+{
+    return float3(
+        1.0 / max(length(MBGI_WorldToVolumeRow0.xyz), 1e-6),
+        1.0 / max(length(MBGI_WorldToVolumeRow1.xyz), 1e-6),
+        1.0 / max(length(MBGI_WorldToVolumeRow2.xyz), 1e-6));
+}
+
+float MBGI_Inside01(float3 UVW)
+{
+    return step(0.0, UVW.x) * step(0.0, UVW.y) * step(0.0, UVW.z) * step(UVW.x, 1.0) * step(UVW.y, 1.0) * step(UVW.z, 1.0);
+}
+
+float MBGI_EdgeFade(float3 UVW)
+{
+    float3 Edge = min(UVW, 1.0 - UVW);
+    float MinEdge = min(Edge.x, min(Edge.y, Edge.z));
+    return saturate(MinEdge / 0.075);
+}
+
+float2 MBGI_OctaEncode(float3 N)
+{
+    N /= max(abs(N.x) + abs(N.y) + abs(N.z), 1e-6);
+    if (N.z < 0.0)
+    {
+        float2 S = float2(N.x >= 0.0 ? 1.0 : -1.0, N.y >= 0.0 ? 1.0 : -1.0);
+        N.xy = (1.0 - abs(N.yx)) * S;
+    }
+    return N.xy * 0.5 + 0.5;
+}
+
+float3 MBGI_OctaDecode(float2 E)
+{
+    float2 F = E * 2.0 - 1.0;
+    float3 N = float3(F.x, F.y, 1.0 - abs(F.x) - abs(F.y));
+    if (N.z < 0.0)
+    {
+        float2 S = float2(N.x >= 0.0 ? 1.0 : -1.0, N.y >= 0.0 ? 1.0 : -1.0);
+        N.xy = (1.0 - abs(N.yx)) * S;
+    }
+    return normalize(N);
+}
+
+uint MBGI_ProbeLinearIndex(float3 ProbeIndex)
+{
+    uint3 Counts = uint3(max(MBGI_ProbeCountsAndMaxDistance.xyz, 1.0));
+    uint3 I = uint3(clamp(ProbeIndex, 0.0, MBGI_ProbeCountsAndMaxDistance.xyz - 1.0));
+    return I.x + I.y * Counts.x + I.z * Counts.x * Counts.y;
+}
+
+float2 MBGI_ProbeTileUV(float3 ProbeIndex, float3 SampleDirection, float4 AtlasInfo)
+{
+    float AtlasWidth = max(AtlasInfo.x, 1.0);
+    float AtlasHeight = max(AtlasInfo.y, 1.0);
+    float TileOuter = max(AtlasInfo.z, 1.0);
+    float OctSize = max(AtlasInfo.w, 1.0);
+    float TilesPerRow = max(floor(AtlasWidth / TileOuter), 1.0);
+    float LinearIndex = (float)MBGI_ProbeLinearIndex(ProbeIndex);
+    float TileX = fmod(LinearIndex, TilesPerRow);
+    float TileY = floor(LinearIndex / TilesPerRow);
+
+    float2 OctUV = MBGI_OctaEncode(SampleDirection);
+    float2 InnerPixel = 1.0 + OctUV * max(OctSize - 1.0, 1.0);
+    float2 Pixel = float2(TileX, TileY) * TileOuter + InnerPixel + 0.5;
+    return Pixel / float2(AtlasWidth, AtlasHeight);
+}
+
+float4 MBGI_SampleProbeAtlas(Texture2D Atlas, float3 ProbeIndex, float3 Direction, float4 AtlasInfo)
+{
+    return Atlas.SampleLevel(MBGI_AtlasSampler, MBGI_ProbeTileUV(ProbeIndex, Direction, AtlasInfo), 0);
+}
+
+float MBGI_ChebyshevVisibility(float2 Moments, float ReceiverDistanceCm)
+{
+    const float MaxDistanceCm = max(MBGI_ProbeCountsAndMaxDistance.w, 100.0);
+    const float Mean = saturate(Moments.x) * MaxDistanceCm;
+    const float MeanSq = saturate(Moments.y) * MaxDistanceCm * MaxDistanceCm;
+
+    if (ReceiverDistanceCm <= Mean)
+    {
+        return 1.0;
+    }
+
+    const float Variance = max(MeanSq - Mean * Mean, 16.0);
+    const float D = ReceiverDistanceCm - Mean;
+    return saturate(Variance / (Variance + D * D));
+}
+
+float3 MBGI_SampleDDGIState(Texture2D IrradianceAtlas, Texture2D DistanceAtlas, float3 UVW, float3 LocalNormal, out float OutVisibility)
+{
+    float3 Counts = max(MBGI_ProbeCountsAndMaxDistance.xyz, 1.0);
+    float3 Grid = saturate(UVW) * (Counts - 1.0);
+    float3 Base = floor(Grid);
+    float3 Frac = saturate(Grid - Base);
+    float3 ReceiverNDC = UVW * 2.0 - 1.0;
+    float3 ExtentCm = MBGI_VolumeExtentCmFromWorldToVolume();
+
+    float3 Sum = 0.0;
+    float WeightSum = 0.0;
+    float VisibilitySum = 0.0;
+
+    [unroll]
+    for (int z = 0; z <= 1; ++z)
+    {
+        [unroll]
+        for (int y = 0; y <= 1; ++y)
+        {
+            [unroll]
+            for (int x = 0; x <= 1; ++x)
+            {
+                float3 Corner = float3(x, y, z);
+                float3 ProbeIndex = clamp(Base + Corner, 0.0, Counts - 1.0);
+                float3 Trilinear = lerp(1.0 - Frac, Frac, Corner);
+                float Weight = Trilinear.x * Trilinear.y * Trilinear.z;
+
+                float3 ProbeUVW = Counts.x > 1.0 || Counts.y > 1.0 || Counts.z > 1.0 ? ProbeIndex / max(Counts - 1.0, 1.0) : float3(0.5, 0.5, 0.5);
+                float3 ProbeNDC = ProbeUVW * 2.0 - 1.0;
+                float3 ProbeToReceiverNDC = ReceiverNDC - ProbeNDC;
+                float ReceiverDistanceCm = length(ProbeToReceiverNDC * ExtentCm);
+                float3 ProbeToReceiverDir = length(ProbeToReceiverNDC) > 1e-5 ? normalize(ProbeToReceiverNDC) : LocalNormal;
+                float3 ReceiverToProbeDir = -ProbeToReceiverDir;
+
+                // RTXGI-style wrap shading uses the direction from the shaded point to the probe, not the
+                // probe-to-point visibility direction. The previous sign suppressed valid probes on normal-facing
+                // surfaces, making raw atlas debug visible while the final composite was nearly invisible.
+                float WrapShading = (dot(ReceiverToProbeDir, LocalNormal) + 1.0) * 0.5;
+                Weight *= (WrapShading * WrapShading) + 0.2;
+
+                // Distance atlas is addressed from the probe toward the shaded point.
+                float4 Distance = MBGI_SampleProbeAtlas(DistanceAtlas, ProbeIndex, ProbeToReceiverDir, MBGI_DistanceAtlasInfo);
+                float MomentVisibility = MBGI_ChebyshevVisibility(Distance.rg, ReceiverDistanceCm);
+                MomentVisibility = max(MomentVisibility * MomentVisibility * MomentVisibility, 0.0);
+                // Distance.b is hit ratio. A ray miss means no occluder was found and must not become zero visibility.
+                // Use hit ratio as confidence in the moments, not as an occlusion multiplier.
+                float HitConfidence = saturate(Distance.b);
+                float Visibility = MBGI_BlendParams.z > 0.5 ? lerp(1.0, MomentVisibility, HitConfidence) : 1.0;
+                Weight *= max(0.05, Visibility);
+                VisibilitySum += Visibility;
+
+                Weight = max(0.000001, Weight);
+                const float CrushThreshold = 0.2;
+                if (Weight < CrushThreshold)
+                {
+                    Weight *= (Weight * Weight) * (1.0 / (CrushThreshold * CrushThreshold));
+                }
+
+                float3 Irradiance = max(MBGI_SampleProbeAtlas(IrradianceAtlas, ProbeIndex, LocalNormal, MBGI_IrradianceAtlasInfo).rgb, 0.0);
+                Sum += Irradiance * Weight;
+                WeightSum += Weight;
+            }
+        }
+    }
+
+    OutVisibility = saturate(VisibilitySum / 8.0);
+    if (WeightSum <= 1e-5)
+    {
+        float3 ProbeIndex = clamp(round(Grid), 0.0, Counts - 1.0);
+        return max(MBGI_SampleProbeAtlas(IrradianceAtlas, ProbeIndex, LocalNormal, MBGI_IrradianceAtlasInfo).rgb, 0.0);
+    }
+
+    // The atlas stores irradiance already. Do not apply the RTXGI runtime 2π factor here;
+    // this prebaked path does the cosine-hemisphere integration in the editor baker.
+    return Sum / WeightSum;
+}
+
+float3 MBGI_SampleStaticDDGI(float3 UVW, float3 LocalNormal, out float Visibility)
+{
+    float VisibilityA = 1.0;
+    float VisibilityB = 1.0;
+    const float Alpha = saturate(MBGI_BlendParams.x);
+
+    if (Alpha >= 0.999 && MBGI_Params.w > 0.5)
+    {
+        Visibility = VisibilityB;
+        return MBGI_SampleDDGIState(MBGI_IrradianceB, MBGI_DistanceB, UVW, LocalNormal, VisibilityB);
+    }
+
+    float3 A = MBGI_SampleDDGIState(MBGI_IrradianceA, MBGI_DistanceA, UVW, LocalNormal, VisibilityA);
+    if (Alpha <= 0.001 || MBGI_Params.w <= 0.5)
+    {
+        Visibility = VisibilityA;
+        return A;
+    }
+
+    float3 B = MBGI_SampleDDGIState(MBGI_IrradianceB, MBGI_DistanceB, UVW, LocalNormal, VisibilityB);
+    Visibility = lerp(VisibilityA, VisibilityB, Alpha);
+    return lerp(A, B, Alpha);
+}
+
+float3 MBGI_ReadBaseColor(float2 PixelPosition)
+{
+    // MBGI_BlendParams.w = 1 when GBufferC is available. If UE does not provide it in this
+    // render permutation, keep GI visible with a neutral diffuse base instead of silently
+    // disabling the entire pass.
+    if (MBGI_BlendParams.w < 0.5)
+    {
+        return float3(1.0, 1.0, 1.0);
+    }
+
+    return saturate(MBGI_GBufferC.Load(int3(int2(PixelPosition), 0)).rgb);
+}
+
+void MovableBakedGIPluginPS(float4 SvPosition : SV_POSITION, out float4 OutColor : SV_Target0)
+{
+    float2 PixelPosition = SvPosition.xy;
+    int DebugMode = (int)round(MBGI_BlendParams.y);
+
+    float3 WorldPosition = MBGI_ReconstructWorldPosition(PixelPosition);
+    if (any(abs(WorldPosition) > 1e7))
+    {
+        OutColor = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 WorldNormal = MBGI_ReadWorldNormal(PixelPosition);
+    float3 LocalNormal = MBGI_WorldNormalToLocal(WorldNormal);
+
+    float3 UnbiasedNDC = MBGI_WorldToVolumeNDC(WorldPosition);
+    float3 UnbiasedUVW = UnbiasedNDC * 0.5 + 0.5;
+    float3 SampleWorldPosition = WorldPosition + WorldNormal * max(MBGI_Params.y, 0.0);
+    float3 UVW = MBGI_WorldToVolumeNDC(SampleWorldPosition) * 0.5 + 0.5;
+    UVW = MBGI_Inside01(UVW) > 0.5 ? UVW : UnbiasedUVW;
+
+    float Inside = MBGI_Inside01(UnbiasedUVW);
+    float Fade = MBGI_EdgeFade(saturate(UnbiasedUVW));
+    float Visibility = 1.0;
+    float3 RawGI = MBGI_SampleStaticDDGI(UVW, LocalNormal, Visibility);
+    float3 BaseColor = MBGI_ReadBaseColor(PixelPosition);
+
+    if (DebugMode == 1)
+    {
+        OutColor = float4(RawGI * Inside * Fade * max(MBGI_Params.x, 0.0), 0.0);
+        return;
+    }
+    if (DebugMode == 2)
+    {
+        OutColor = float4(0.0, Inside, 0.0, 0.0);
+        return;
+    }
+    if (DebugMode == 3)
+    {
+        OutColor = float4(saturate(UVW) * Inside, 0.0);
+        return;
+    }
+    if (DebugMode == 4)
+    {
+        OutColor = float4(BaseColor, 0.0);
+        return;
+    }
+    if (DebugMode == 5)
+    {
+        OutColor = float4(RawGI * Inside * Fade, 0.0);
+        return;
+    }
+    if (DebugMode == 6)
+    {
+        OutColor = float4(saturate(MBGI_BlendParams.x).xxx * Inside, 0.0);
+        return;
+    }
+    if (DebugMode == 7)
+    {
+        float3 Counts = max(MBGI_ProbeCountsAndMaxDistance.xyz, 1.0);
+        float3 Cell = floor(saturate(UVW) * max(Counts - 1.0, 1.0)) / max(Counts - 1.0, 1.0);
+        OutColor = float4(Cell * Inside, 0.0);
+        return;
+    }
+    if (DebugMode == 8)
+    {
+        OutColor = float4(Visibility.xxx * Inside, 0.0);
+        return;
+    }
+
+    // Convert irradiance to diffuse outgoing radiance for this fullscreen composite.
+    // The delegate writes additive lighting directly to SceneColor, so apply the Lambert term here.
+    float3 Contribution = RawGI * (BaseColor / MBGI_PI) * max(MBGI_Params.x, 0.0) * Inside * Fade;
+    OutColor = float4(Contribution, 0.0);
+}
