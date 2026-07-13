@@ -1,0 +1,52 @@
+// Static DDGI editor bake: probe closest-hit shader.
+//
+// Kept in its own file so its reference to the FMBGIVertexData uniform buffer only attaches that UB to the
+// closest-hit shader (referencing it in the shared ray-gen/miss file would make those shaders fault on an
+// unbound uniform buffer at dispatch).
+//
+// Computes a smooth interpolated world normal from the per-instance packed-tangents buffer (bound as a local
+// uniform buffer) and packs it into the payload's InstanceID; the ray-gen shader unpacks it and shades an
+// analytic single bounce. Falls back to the geometric face normal when tangents are unavailable/degenerate.
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/RayTracing/RayTracingCommon.ush"
+#include "/Engine/Private/RayTracing/RayTracingHitGroupCommon.ush"
+
+// Per-instance geometry, bound as a local hit-group uniform buffer (see FMBGIVertexData in the baker .cpp).
+// Referencing it here is what makes it auto-bind to this shader.
+
+RAY_TRACING_ENTRY_CLOSEST_HIT(MBGIProbeTraceCHS,
+    FDefaultPayload, Payload,
+    FRayTracingIntersectionAttributes, Attributes)
+{
+    Payload.HitT = RayTCurrent();
+
+    // Triangle vertex indices + local positions come from the auto-bound system index/vertex buffers.
+    FTriangleBaseAttributes Tri = LoadTriangleBaseAttributes(PrimitiveIndex());
+    float2 Bary = Attributes.GetBarycentrics();
+    float3 Weights = float3(1.0 - Bary.x - Bary.y, Bary.x, Bary.y);
+
+    // Packed tangents are an SNORM Buffer<float4>, two elements per vertex; [2v+1].xyz is the vertex normal.
+    // TangentBias is identity for SNORM, so no extra decode is needed.
+    float3 N0 = TangentBias(MBGIVertexData.TangentsSRV[2 * Tri.Indices[0] + 1].xyz);
+    float3 N1 = TangentBias(MBGIVertexData.TangentsSRV[2 * Tri.Indices[1] + 1].xyz);
+    float3 N2 = TangentBias(MBGIVertexData.TangentsSRV[2 * Tri.Indices[2] + 1].xyz);
+    float3 LocalNormal = N0 * Weights.x + N1 * Weights.y + N2 * Weights.z;
+
+    // Fall back to the geometric face normal if the tangent buffer was missing/degenerate.
+    if (dot(LocalNormal, LocalNormal) < 1e-4)
+    {
+        float3 Edge1 = Tri.LocalPositions[1] - Tri.LocalPositions[0];
+        float3 Edge2 = Tri.LocalPositions[2] - Tri.LocalPositions[0];
+        LocalNormal = cross(Edge2, Edge1);
+    }
+
+    // Object -> world for normals uses the inverse-transpose of the world-to-object matrix.
+    float3 WorldNormal = normalize(mul(LocalNormal, transpose((float3x3)WorldToObject4x3())));
+    Payload.InstanceID = PackNormalToUInt32(WorldNormal);
+
+    // Per-instance average material colour + emissive, packed into the otherwise-unused payload fields for
+    // the ray-gen to shade with (radiance = albedo*(direct+indirect+ambient) + emissive).
+    Payload.PrimitiveIndex = PackR11G11B10F(max(MBGIVertexData.ConstAlbedo, 0.0));
+    Payload.InstanceIndex = PackR11G11B10F(max(MBGIVertexData.ConstEmissive, 0.0));
+}

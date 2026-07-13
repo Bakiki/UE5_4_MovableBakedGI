@@ -11,10 +11,17 @@ Texture2D MBGI_IrradianceA;
 Texture2D MBGI_DistanceA;
 Texture2D MBGI_IrradianceB;
 Texture2D MBGI_DistanceB;
+Texture2D MBGI_ProbeOffsetTexture;    // per-probe relocation: xyz = world offset (cm), w = active; probeCount x 1
+int MBGI_HasProbeOffsets;             // 1 = probes were relocated; sample offsets, skip inactive
 SamplerState MBGI_AtlasSampler;
 
 float4 MBGI_Params;                    // x=intensity, y=normal bias cm, z=view bias cm, w=has B
 float4 MBGI_BlendParams;               // x=blend alpha, y=debug mode, z=visibility enabled, w=GBufferC available
+float4 MBGI_SkyLightParams;            // xyz=sky colour (linear), w=sky fill intensity scale
+float MBGI_SkyExcludeFromBox;          // 0..1: how much the sky fill fades out inside the volume
+Texture2D MBGI_RuntimeSkyTexture;      // equirect sky (from SkyMaterial); the fill samples it by normal
+SamplerState MBGI_RuntimeSkySampler;
+int MBGI_HasRuntimeSky;                // 1 = sample the sky texture for the fill, 0 = flat MBGI_SkyLightParams.xyz
 float4 MBGI_ProbeCountsAndMaxDistance; // xyz=probe counts, w=max trace distance cm
 float4 MBGI_IrradianceAtlasInfo;       // x=width, y=height, z=tile outer size, w=oct size
 float4 MBGI_DistanceAtlasInfo;         // x=width, y=height, z=tile outer size, w=oct size
@@ -59,6 +66,22 @@ float3 MBGI_WorldToVolumeNDC(float3 WorldPosition)
 {
     float4 P = float4(WorldPosition, 1.0);
     return float3(dot(P, MBGI_WorldToVolumeRow0), dot(P, MBGI_WorldToVolumeRow1), dot(P, MBGI_WorldToVolumeRow2));
+}
+
+// Equirectangular sky sampled by world direction (Z-up lat/long), matching the bake's convention. The fill
+// samples the small runtime sky texture by the surface normal, giving a soft directional (diffuse-like) tint.
+float3 MBGI_SampleRuntimeSky(float3 WorldDirection)
+{
+    float3 D = normalize(WorldDirection);
+    float U = atan2(D.y, D.x) * (0.5 / MBGI_PI) + 0.5;
+    float V = acos(clamp(D.z, -1.0, 1.0)) * (1.0 / MBGI_PI);
+    return max(MBGI_RuntimeSkyTexture.SampleLevel(MBGI_RuntimeSkySampler, float2(U, V), 0).rgb, 0.0);
+}
+
+// Sky fill tint: the material sky sampled by normal when available, else the flat Sky Colour.
+float3 MBGI_SkyFillTint(float3 WorldNormal)
+{
+    return MBGI_HasRuntimeSky != 0 ? MBGI_SampleRuntimeSky(WorldNormal) : max(MBGI_SkyLightParams.xyz, 0.0);
 }
 
 float3 MBGI_WorldNormalToLocal(float3 WorldNormal)
@@ -182,10 +205,24 @@ float3 MBGI_SampleDDGIState(Texture2D IrradianceAtlas, Texture2D DistanceAtlas, 
                 float3 Corner = float3(x, y, z);
                 float3 ProbeIndex = clamp(Base + Corner, 0.0, Counts - 1.0);
                 float3 Trilinear = lerp(1.0 - Frac, Frac, Corner);
-                float Weight = Trilinear.x * Trilinear.y * Trilinear.z;
+                float Weight = Trilinear.x * Trilinear.y * Trilinear.z; // standard trilinear (soft transitions)
 
                 float3 ProbeUVW = Counts.x > 1.0 || Counts.y > 1.0 || Counts.z > 1.0 ? ProbeIndex / max(Counts - 1.0, 1.0) : float3(0.5, 0.5, 0.5);
                 float3 ProbeNDC = ProbeUVW * 2.0 - 1.0;
+                // Phase 4 relocation: shift the probe to its baked position and drop inactive (buried) probes.
+                float ProbeActive = 1.0;
+                if (MBGI_HasProbeOffsets != 0)
+                {
+                    int ProbeLinear = (int)MBGI_ProbeLinearIndex(ProbeIndex);
+                    float4 ProbeOffset = MBGI_ProbeOffsetTexture.Load(int3(ProbeLinear, 0, 0));
+                    // World-cm offset -> volume NDC via the world->volume rotation rows (handles a rotated/scaled
+                    // volume, matching the world-space offset the bake traced with).
+                    ProbeNDC += float3(
+                        dot(ProbeOffset.xyz, MBGI_WorldToVolumeRow0.xyz),
+                        dot(ProbeOffset.xyz, MBGI_WorldToVolumeRow1.xyz),
+                        dot(ProbeOffset.xyz, MBGI_WorldToVolumeRow2.xyz));
+                    ProbeActive = ProbeOffset.w;
+                }
                 float3 ProbeToReceiverNDC = ReceiverNDC - ProbeNDC;
                 float ReceiverDistanceCm = length(ProbeToReceiverNDC * ExtentCm);
                 float3 ProbeToReceiverDir = length(ProbeToReceiverNDC) > 1e-5 ? normalize(ProbeToReceiverNDC) : LocalNormal;
@@ -209,11 +246,7 @@ float3 MBGI_SampleDDGIState(Texture2D IrradianceAtlas, Texture2D DistanceAtlas, 
                 VisibilitySum += Visibility;
 
                 Weight = max(0.000001, Weight);
-                const float CrushThreshold = 0.2;
-                if (Weight < CrushThreshold)
-                {
-                    Weight *= (Weight * Weight) * (1.0 / (CrushThreshold * CrushThreshold));
-                }
+                Weight *= ProbeActive; // inactive (buried) probes are dropped from the blend
 
                 float3 Irradiance = max(MBGI_SampleProbeAtlas(IrradianceAtlas, ProbeIndex, LocalNormal, MBGI_IrradianceAtlasInfo).rgb, 0.0);
                 Sum += Irradiance * Weight;
@@ -258,6 +291,55 @@ float3 MBGI_SampleStaticDDGI(float3 UVW, float3 LocalNormal, out float Visibilit
     return lerp(A, B, Alpha);
 }
 
+// Separable sky term: the irradiance-atlas alpha stores per-probe cosine-integrated sky visibility
+// (1 = open to sky, 0 = occluded), sampled in the surface-normal direction and trilinearly blended
+// across the eight surrounding probes. Debug-only for now; the runtime sky reconstruction will fold
+// this into lighting in a later increment (E = rgb + SkyIntensity * SkyColor * skyVis).
+float MBGI_SampleSkyVisibilityState(Texture2D IrradianceAtlas, float3 UVW, float3 LocalNormal)
+{
+    float3 Counts = max(MBGI_ProbeCountsAndMaxDistance.xyz, 1.0);
+    float3 Grid = saturate(UVW) * (Counts - 1.0);
+    float3 Base = floor(Grid);
+    float3 Frac = saturate(Grid - Base);
+
+    float VisibilitySum = 0.0;
+    float WeightSum = 0.0;
+
+    [unroll]
+    for (int z = 0; z <= 1; ++z)
+    {
+        [unroll]
+        for (int y = 0; y <= 1; ++y)
+        {
+            [unroll]
+            for (int x = 0; x <= 1; ++x)
+            {
+                float3 Corner = float3(x, y, z);
+                float3 ProbeIndex = clamp(Base + Corner, 0.0, Counts - 1.0);
+                float3 Trilinear = lerp(1.0 - Frac, Frac, Corner);
+                float Weight = Trilinear.x * Trilinear.y * Trilinear.z;
+                float SkyVis = saturate(MBGI_SampleProbeAtlas(IrradianceAtlas, ProbeIndex, LocalNormal, MBGI_IrradianceAtlasInfo).a);
+                VisibilitySum += SkyVis * Weight;
+                WeightSum += Weight;
+            }
+        }
+    }
+
+    return WeightSum > 1e-5 ? VisibilitySum / WeightSum : 0.0;
+}
+
+float MBGI_SampleSkyVisibility(float3 UVW, float3 LocalNormal)
+{
+    const float Alpha = saturate(MBGI_BlendParams.x);
+    float VisA = MBGI_SampleSkyVisibilityState(MBGI_IrradianceA, UVW, LocalNormal);
+    if (Alpha <= 0.001 || MBGI_Params.w <= 0.5)
+    {
+        return VisA;
+    }
+    float VisB = MBGI_SampleSkyVisibilityState(MBGI_IrradianceB, UVW, LocalNormal);
+    return lerp(VisA, VisB, Alpha);
+}
+
 float3 MBGI_ReadBaseColor(float2 PixelPosition)
 {
     // MBGI_BlendParams.w = 1 when GBufferC is available. If UE does not provide it in this
@@ -296,11 +378,12 @@ void MovableBakedGIPluginPS(float4 SvPosition : SV_POSITION, out float4 OutColor
     float Fade = MBGI_EdgeFade(saturate(UnbiasedUVW));
     float Visibility = 1.0;
     float3 RawGI = MBGI_SampleStaticDDGI(UVW, LocalNormal, Visibility);
+    float3 AdjustedGI = max(RawGI, 0.0); // undistorted: no legacy ambient-reject / colour-bleed / curve
     float3 BaseColor = MBGI_ReadBaseColor(PixelPosition);
 
     if (DebugMode == 1)
     {
-        OutColor = float4(RawGI * Inside * Fade * max(MBGI_Params.x, 0.0), 0.0);
+        OutColor = float4(AdjustedGI * Inside * Fade * max(MBGI_Params.x, 0.0), 0.0);
         return;
     }
     if (DebugMode == 2)
@@ -340,9 +423,32 @@ void MovableBakedGIPluginPS(float4 SvPosition : SV_POSITION, out float4 OutColor
         OutColor = float4(Visibility.xxx * Inside, 0.0);
         return;
     }
+    if (DebugMode == 16)
+    {
+        // Separable sky visibility (irradiance atlas alpha). Bright = open to sky, dark = occluded.
+        float SkyVisibility = MBGI_SampleSkyVisibility(UVW, LocalNormal);
+        OutColor = float4(SkyVisibility.xxx * Inside, 0.0);
+        return;
+    }
+    if (DebugMode == 17)
+    {
+        // Plugin sky fill only (SkyTint * IntensityScale * albedo, faded out inside the box).
+        float SkyInsideFactor = Inside * Fade;
+        float SkyFillStrength = max(MBGI_SkyLightParams.w, 0.0) * (1.0 - saturate(MBGI_SkyExcludeFromBox) * SkyInsideFactor);
+        OutColor = float4(MBGI_SkyFillTint(WorldNormal) * SkyFillStrength * BaseColor, 0.0);
+        return;
+    }
 
-    // Convert irradiance to diffuse outgoing radiance for this fullscreen composite.
-    // The delegate writes additive lighting directly to SceneColor, so apply the Lambert term here.
-    float3 Contribution = RawGI * (BaseColor / MBGI_PI) * max(MBGI_Params.x, 0.0) * Inside * Fade;
-    OutColor = float4(Contribution, 0.0);
+    // Plugin sky fill (use with the engine Skylight OFF): a flat SkyColour * IntensityScale * albedo term.
+    // It is applied EVERYWHERE (not masked to the box) so geometry outside any volume is still lit, and it is
+    // faded out INSIDE this volume by ExcludeFromBoundingBox so the interior is lit by the occlusion-aware
+    // baked GI instead of a flat flood. VR-cheap; no engine Skylight/DFAO needed.
+    float SkyInsideFactor = Inside * Fade;                    // 0 outside / at the edge -> 1 deep inside the box
+    float SkyFillStrength = max(MBGI_SkyLightParams.w, 0.0) * (1.0 - saturate(MBGI_SkyExcludeFromBox) * SkyInsideFactor);
+    float3 SkyFill = MBGI_SkyFillTint(WorldNormal) * SkyFillStrength * BaseColor;
+
+    // Bounced GI is inside-only (Lambert 1/pi, scaled by Intensity); the sky fill covers inside + outside.
+    // The delegate writes additive lighting directly to SceneColor.
+    float3 GIContribution = AdjustedGI * (BaseColor / MBGI_PI) * max(MBGI_Params.x, 0.0) * SkyInsideFactor;
+    OutColor = float4(GIContribution + SkyFill, 0.0);
 }

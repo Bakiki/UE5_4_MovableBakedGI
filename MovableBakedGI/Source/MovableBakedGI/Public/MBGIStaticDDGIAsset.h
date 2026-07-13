@@ -25,6 +25,10 @@ struct MOVABLEBAKEDGI_API FMBGIDDGIState
     UPROPERTY()
     TArray<uint8> DistanceData;
 
+    /** Optional per-probe relocation, one RGBA16F texel per probe (xyz = world offset cm, w = active). Empty = probes on grid. */
+    UPROPERTY()
+    TArray<uint8> ProbeOffsetData;
+
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Static DDGI|Bake Metadata")
     FGuid BakeGuid;
 
@@ -33,6 +37,13 @@ struct MOVABLEBAKEDGI_API FMBGIDDGIState
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Static DDGI|Bake Metadata")
     FTransform BakedVolumeTransform = FTransform::Identity;
+
+    /** Probe grid this state was actually baked at. Guards against blending/showing states baked at a
+     *  different layout: ProbeCounts is asset-wide but each state stores its own atlas, and a state baked at
+     *  a different grid - even the same total with a different X/Y/Z split - reads back scrambled through the
+     *  current addressing. Zero = legacy/unknown (baked before this field; falls back to the byte-size guard). */
+    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Static DDGI|Bake Metadata")
+    FIntVector BakedProbeCounts = FIntVector::ZeroValue;
 
     UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Static DDGI|Bake Metadata")
     int64 DataHash = 0;

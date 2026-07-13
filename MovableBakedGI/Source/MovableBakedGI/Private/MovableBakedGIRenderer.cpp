@@ -3,22 +3,23 @@
 #include "MBGIStaticDDGIAsset.h"
 
 #include "DataDrivenShaderPlatformInfo.h"
-#include "DeferredShadingRenderer.h"
+#include "FXRenderingUtils.h"
 #include "GlobalShader.h"
 #include "HAL/IConsoleManager.h"
 #include "PixelShaderUtils.h"
+#include "PostProcess/PostProcessInputs.h"
 #include "RenderGraphBuilder.h"
 #include "RHICommandList.h"
 #include "RHIStaticStates.h"
-#include "RHITypes.h"
-#include "ScenePrivate.h"
+#include "SceneTexturesConfig.h"
+#include "SceneView.h"
 #include "ShaderParameterStruct.h"
 #include "Stats/Stats.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogMovableBakedGIRenderer, Log, All);
 
 DECLARE_STATS_GROUP(TEXT("MovableBakedGI"), STATGROUP_MovableBakedGI, STATCAT_Advanced);
-DECLARE_CYCLE_STAT(TEXT("Render Diffuse Indirect Delegate"), STAT_MovableBakedGI_RenderDiffuseIndirectLight, STATGROUP_MovableBakedGI);
+DECLARE_CYCLE_STAT(TEXT("PrePostProcess Composite"), STAT_MovableBakedGI_RenderDiffuseIndirectLight, STATGROUP_MovableBakedGI);
 DECLARE_CYCLE_STAT(TEXT("Apply Pass Setup"), STAT_MovableBakedGI_ApplyPassSetup, STATGROUP_MovableBakedGI);
 DECLARE_CYCLE_STAT(TEXT("Upload Atlas"), STAT_MovableBakedGI_UploadAtlas, STATGROUP_MovableBakedGI);
 DECLARE_DWORD_COUNTER_STAT(TEXT("Uploaded Volume States"), STAT_MovableBakedGI_UploadedVolumeStates, STATGROUP_MovableBakedGI);
@@ -31,22 +32,17 @@ static TAutoConsoleVariable<int32> CVarMBGIEnable(
     TEXT("Enables the Static DDGI plugin renderer. 0=off, 1=on."),
     ECVF_RenderThreadSafe);
 
-static TAutoConsoleVariable<int32> CVarMBGIRequirePluginGI(
-    TEXT("r.MovableBakedGI.RequirePluginGI"),
-    1,
-    TEXT("Only render when r.DynamicGlobalIlluminationMethod is Plugin. In UE 5.4 Plugin GI is cvar value 3. 0=allow whenever the delegate is called, 1=require Plugin GI."),
-    ECVF_RenderThreadSafe);
-
 static TAutoConsoleVariable<float> CVarMBGIGlobalStrength(
     TEXT("r.MovableBakedGI.GlobalStrength"),
     1.0f,
     TEXT("Global multiplier for Static DDGI. Use per-volume Intensity first."),
     ECVF_RenderThreadSafe);
 
+
 static TAutoConsoleVariable<int32> CVarMBGIDebug(
     TEXT("r.MovableBakedGI.Debug"),
     0,
-    TEXT("Static DDGI debug view. 0=normal, 1=GI only, 2=volume mask, 3=local UVW, 4=base color, 5=raw irradiance, 6=blend alpha, 7=probe cell index, 8=visibility weight, 9=delegate alive, 10=plugin/state upload, 11=required resources."),
+    TEXT("Static DDGI debug view. 0=normal, 1=GI only, 2=volume mask, 3=local UVW, 4=base color, 5=raw irradiance, 6=blend alpha, 7=probe cell index, 8=visibility weight, 9=SVE alive, 10=uploaded state, 11=required resources, 16=sky visibility, 17=sky fill."),
     ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<int32> CVarMBGIDebugLog(
@@ -69,10 +65,6 @@ static TAutoConsoleVariable<int32> CVarMBGIProfileLog(
 
 namespace MBGIStaticDDGIRenderer
 {
-    // UE 5.4: unreal.DynamicGlobalIlluminationMethod.PLUGIN has cvar value 3.
-    // Do not use the RTXGI sample value from other branches/versions here.
-    static constexpr int32 UE54_PLUGIN_GI_CVAR_VALUE = 3;
-
     static TMap<uint32, FMBGIStaticDDGIRenderState> GVolumeStates;
     static uint32 GRenderSkipLogCounter = 0;
 
@@ -92,17 +84,6 @@ namespace MBGIStaticDDGIRenderer
         {
             UE_LOG(LogMovableBakedGIRenderer, Warning, TEXT("Static DDGI skipped: %s"), Reason);
         }
-    }
-
-    static int32 GetDynamicGIMethod_RenderThread()
-    {
-        IConsoleVariable* DynamicGIMethod = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicGlobalIlluminationMethod"));
-        return DynamicGIMethod ? DynamicGIMethod->GetInt() : -1;
-    }
-
-    static bool IsPluginGIMethodEnabled_RenderThread()
-    {
-        return GetDynamicGIMethod_RenderThread() == UE54_PLUGIN_GI_CVAR_VALUE;
     }
 
     static FTextureRHIRef CreateAndUploadAtlas_RenderThread(
@@ -137,7 +118,7 @@ namespace MBGIStaticDDGIRenderer
         return Texture;
     }
 
-    static const FMBGIStaticDDGIRenderState* FindBestStateForView_RenderThread(const FViewInfo& View)
+    static const FMBGIStaticDDGIRenderState* FindBestStateForView_RenderThread(const FSceneView& View)
     {
         const FSceneInterface* ViewScene = (View.Family != nullptr) ? View.Family->Scene : nullptr;
         if (!ViewScene)
@@ -193,13 +174,14 @@ IMPLEMENT_GLOBAL_SHADER(
 
 static void AddMBGIDiagnosticPass(
     FRDGBuilder& GraphBuilder,
-    const FViewInfo& View,
+    const FSceneView& View,
+    const FIntRect& ViewRect,
     FRDGTextureRef SceneColor,
     const FVector4f& Color,
     const TCHAR* EventName)
 {
     (void)EventName;
-    if (!SceneColor || View.ViewRect.IsEmpty())
+    if (!SceneColor || ViewRect.IsEmpty())
     {
         return;
     }
@@ -216,7 +198,7 @@ static void AddMBGIDiagnosticPass(
         RDG_EVENT_NAME("Static DDGI Diagnostic"),
         PixelShader,
         Parameters,
-        View.ViewRect,
+        ViewRect,
         TStaticBlendState<>::GetRHI(),
         TStaticRasterizerState<>::GetRHI(),
         TStaticDepthStencilState<false, CF_Always>::GetRHI());
@@ -238,10 +220,17 @@ public:
         SHADER_PARAMETER_TEXTURE(Texture2D, MBGI_DistanceA)
         SHADER_PARAMETER_TEXTURE(Texture2D, MBGI_IrradianceB)
         SHADER_PARAMETER_TEXTURE(Texture2D, MBGI_DistanceB)
+        SHADER_PARAMETER_TEXTURE(Texture2D, MBGI_ProbeOffsetTexture)
+        SHADER_PARAMETER(int32, MBGI_HasProbeOffsets)
         SHADER_PARAMETER_SAMPLER(SamplerState, MBGI_AtlasSampler)
 
         SHADER_PARAMETER(FVector4f, MBGI_Params)
         SHADER_PARAMETER(FVector4f, MBGI_BlendParams)
+        SHADER_PARAMETER(FVector4f, MBGI_SkyLightParams)
+        SHADER_PARAMETER(float, MBGI_SkyExcludeFromBox)
+        SHADER_PARAMETER_TEXTURE(Texture2D, MBGI_RuntimeSkyTexture)
+        SHADER_PARAMETER_SAMPLER(SamplerState, MBGI_RuntimeSkySampler)
+        SHADER_PARAMETER(int32, MBGI_HasRuntimeSky)
         SHADER_PARAMETER(FVector4f, MBGI_ProbeCountsAndMaxDistance)
         SHADER_PARAMETER(FVector4f, MBGI_IrradianceAtlasInfo)
         SHADER_PARAMETER(FVector4f, MBGI_DistanceAtlasInfo)
@@ -275,20 +264,18 @@ FMovableBakedGIRenderer::~FMovableBakedGIRenderer()
 
 void FMovableBakedGIRenderer::Initialize()
 {
-    if (!RenderDiffuseIndirectLightHandle.IsValid())
+    if (!SceneViewExtension.IsValid())
     {
-        RenderDiffuseIndirectLightHandle = FGlobalIlluminationPluginDelegates::RenderDiffuseIndirectLight().AddStatic(&FMovableBakedGIRenderer::RenderDiffuseIndirectLight);
-        UE_LOG(LogMovableBakedGIRenderer, Log, TEXT("Static DDGI registered Dynamic GI Plugin diffuse-indirect delegate."));
+        SceneViewExtension = FSceneViewExtensions::NewExtension<FMovableBakedGISceneViewExtension>();
+        UE_LOG(LogMovableBakedGIRenderer, Log, TEXT("Static DDGI registered SceneViewExtension (PrePostProcessPass composite; no Renderer/Private, binary-engine compatible)."));
     }
 }
 
 void FMovableBakedGIRenderer::Deinitialize()
 {
-    if (RenderDiffuseIndirectLightHandle.IsValid())
-    {
-        FGlobalIlluminationPluginDelegates::RenderDiffuseIndirectLight().Remove(RenderDiffuseIndirectLightHandle);
-        RenderDiffuseIndirectLightHandle.Reset();
-    }
+    // Dropping our shared ref deregisters the extension from the global registry; frames already
+    // gathered on the render thread keep their own ref alive until they finish.
+    SceneViewExtension.Reset();
 
     ENQUEUE_RENDER_COMMAND(MBGI_ClearStaticDDGIStates)(
         [](FRHICommandListImmediate& RHICmdList)
@@ -313,6 +300,7 @@ void FMovableBakedGIRenderer::SetVolumeState_RenderThread(const FMBGIStaticDDGIR
     FTextureRHIRef ExistingDistanceA = StoredState.DistanceA;
     FTextureRHIRef ExistingIrradianceB = StoredState.IrradianceB;
     FTextureRHIRef ExistingDistanceB = StoredState.DistanceB;
+    FTextureRHIRef ExistingProbeOffsetTexture = StoredState.ProbeOffsetTexture;
 
     StoredState = State;
 
@@ -321,6 +309,11 @@ void FMovableBakedGIRenderer::SetVolumeState_RenderThread(const FMBGIStaticDDGIR
         FRHICommandListImmediate& RHICmdList = FRHICommandListExecutor::GetImmediateCommandList();
         StoredState.IrradianceA = MBGIStaticDDGIRenderer::CreateAndUploadAtlas_RenderThread(RHICmdList, TEXT("MBGI_IrradianceA"), UploadPayload->IrradianceAtlasSize, UploadPayload->IrradianceA);
         StoredState.DistanceA = MBGIStaticDDGIRenderer::CreateAndUploadAtlas_RenderThread(RHICmdList, TEXT("MBGI_DistanceA"), UploadPayload->DistanceAtlasSize, UploadPayload->DistanceA);
+
+        // Per-probe relocation offsets uploaded as a probeCount x 1 RGBA16F row (null when relocation is off).
+        StoredState.ProbeOffsetTexture = (UploadPayload->ProbeCount > 0 && UploadPayload->ProbeOffsetData.Num() == UploadPayload->ProbeCount * MBGI_RGBA16F_BYTES_PER_TEXEL)
+            ? MBGIStaticDDGIRenderer::CreateAndUploadAtlas_RenderThread(RHICmdList, TEXT("MBGI_ProbeOffsets"), FIntPoint(UploadPayload->ProbeCount, 1), UploadPayload->ProbeOffsetData)
+            : FTextureRHIRef();
 
         if (UploadPayload->IrradianceB.Num() == UploadPayload->IrradianceAtlasSize.X * UploadPayload->IrradianceAtlasSize.Y * MBGI_RGBA16F_BYTES_PER_TEXEL &&
             UploadPayload->DistanceB.Num() == UploadPayload->DistanceAtlasSize.X * UploadPayload->DistanceAtlasSize.Y * MBGI_RGBA16F_BYTES_PER_TEXEL)
@@ -341,6 +334,7 @@ void FMovableBakedGIRenderer::SetVolumeState_RenderThread(const FMBGIStaticDDGIR
         StoredState.DistanceA = ExistingDistanceA;
         StoredState.IrradianceB = ExistingIrradianceB;
         StoredState.DistanceB = ExistingDistanceB;
+        StoredState.ProbeOffsetTexture = ExistingProbeOffsetTexture;
     }
 
     if (!StoredState.IrradianceA.IsValid() || !StoredState.DistanceA.IsValid())
@@ -388,11 +382,15 @@ void FMovableBakedGIRenderer::ClearVolumeStates_RenderThread()
     SET_DWORD_STAT(STAT_MovableBakedGI_UploadedVolumeStates, 0);
 }
 
-void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
-    const FScene& Scene,
-    const FViewInfo& View,
+FMovableBakedGISceneViewExtension::FMovableBakedGISceneViewExtension(const FAutoRegister& AutoRegister)
+    : FSceneViewExtensionBase(AutoRegister)
+{
+}
+
+void FMovableBakedGISceneViewExtension::PrePostProcessPass_RenderThread(
     FRDGBuilder& GraphBuilder,
-    FGlobalIlluminationPluginResources& Resources)
+    const FSceneView& View,
+    const FPostProcessingInputs& Inputs)
 {
     SCOPE_CYCLE_COUNTER(STAT_MovableBakedGI_RenderDiffuseIndirectLight);
 
@@ -404,29 +402,36 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
         return;
     }
 
-    // Debug 9 proves the UE Dynamic-GI plugin delegate and SceneColor write path are alive.
-    // It intentionally does not require an uploaded DDGI state, depth, GBuffer, or volume bounds.
-    if (DebugMode == 9)
+    // Public/Internal scene textures: SceneColor (HDR, pre-tonemap), SceneDepth, GBufferA (normal),
+    // GBufferC (base color). All come from the engine's scene-texture uniform buffer.
+    if (!Inputs.SceneTextures)
     {
-        AddMBGIDiagnosticPass(GraphBuilder, View, Resources.SceneColor, FVector4f(1.0f, 0.0f, 1.0f, 1.0f), TEXT("Static DDGI Diagnostic DelegateAlive"));
+        MBGIStaticDDGIRenderer::DebugLogSkip_RenderThread(TEXT("no scene-texture uniform buffer at PrePostProcessPass"));
         return;
     }
 
-    if (CVarMBGIRequirePluginGI.GetValueOnRenderThread() != 0 && !MBGIStaticDDGIRenderer::IsPluginGIMethodEnabled_RenderThread())
+    const FSceneTextureUniformParameters* SceneTextures = Inputs.SceneTextures->GetContents();
+    if (!SceneTextures)
     {
-        if (CVarMBGIDebugLog.GetValueOnRenderThread() != 0)
-        {
-            UE_LOG(LogMovableBakedGIRenderer, Warning, TEXT("Static DDGI skipped: r.DynamicGlobalIlluminationMethod=%d, expected UE 5.4 Plugin value %d."),
-                MBGIStaticDDGIRenderer::GetDynamicGIMethod_RenderThread(),
-                MBGIStaticDDGIRenderer::UE54_PLUGIN_GI_CVAR_VALUE);
-        }
+        MBGIStaticDDGIRenderer::DebugLogSkip_RenderThread(TEXT("scene-texture uniform buffer has no contents"));
+        return;
+    }
 
-        // Yellow diagnostic means the UE delegate was called, but this plugin rejected the pass because
-        // the project/post-process GI method is not the UE 5.4 Plugin enum value.
-        if (DebugMode == 10 && Resources.SceneColor)
-        {
-            AddMBGIDiagnosticPass(GraphBuilder, View, Resources.SceneColor, FVector4f(1.0f, 1.0f, 0.0f, 1.0f), TEXT("Static DDGI Diagnostic WrongGIMethod"));
-        }
+    FRDGTextureRef SceneColor = SceneTextures->SceneColorTexture;
+    FRDGTextureRef SceneDepthZ = SceneTextures->SceneDepthTexture;
+    FRDGTextureRef GBufferA = SceneTextures->GBufferATexture;
+    FRDGTextureRef GBufferC = SceneTextures->GBufferCTexture;
+
+    // Render-space (internal, pre-upscale) view rectangle. FSceneView only exposes the output-space
+    // UnscaledViewRect; this public helper returns the rect that matches SceneColor/GBuffer texels
+    // and is correct per-eye for instanced-stereo VR.
+    const FIntRect ViewRect = UE::FXRenderingUtils::GetRawViewRectUnsafe(View);
+
+    // Debug 9 proves the SceneViewExtension composite path is alive. It intentionally does not
+    // require an uploaded DDGI state, GBuffer, or volume bounds.
+    if (DebugMode == 9)
+    {
+        AddMBGIDiagnosticPass(GraphBuilder, View, ViewRect, SceneColor, FVector4f(1.0f, 0.0f, 1.0f, 1.0f), TEXT("Static DDGI Diagnostic SVEAlive"));
         return;
     }
 
@@ -434,13 +439,14 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
     // Red channel means missing depth, green means GBufferA normals exist, blue means GBufferC base color exists.
     if (DebugMode == 11)
     {
-        if (Resources.SceneColor)
+        if (SceneColor)
         {
             AddMBGIDiagnosticPass(
                 GraphBuilder,
                 View,
-                Resources.SceneColor,
-                FVector4f(Resources.SceneDepthZ ? 0.0f : 1.0f, Resources.GBufferA ? 1.0f : 0.0f, Resources.GBufferC ? 1.0f : 0.0f, 1.0f),
+                ViewRect,
+                SceneColor,
+                FVector4f(SceneDepthZ ? 0.0f : 1.0f, GBufferA ? 1.0f : 0.0f, GBufferC ? 1.0f : 0.0f, 1.0f),
                 TEXT("Static DDGI Diagnostic RequiredResources"));
         }
         return;
@@ -450,9 +456,9 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
     if (!State)
     {
         MBGIStaticDDGIRenderer::DebugLogSkip_RenderThread(TEXT("no valid uploaded volume state for this view/scene"));
-        if (DebugMode == 10 && Resources.SceneColor)
+        if (DebugMode == 10 && SceneColor)
         {
-            AddMBGIDiagnosticPass(GraphBuilder, View, Resources.SceneColor, FVector4f(1.0f, 0.0f, 0.0f, 1.0f), TEXT("Static DDGI Diagnostic NoUploadedState"));
+            AddMBGIDiagnosticPass(GraphBuilder, View, ViewRect, SceneColor, FVector4f(1.0f, 0.0f, 0.0f, 1.0f), TEXT("Static DDGI Diagnostic NoUploadedState"));
         }
         return;
     }
@@ -460,38 +466,42 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
     // Debug 10 proves that at least one valid volume state made it to the render thread.
     if (DebugMode == 10)
     {
-        AddMBGIDiagnosticPass(GraphBuilder, View, Resources.SceneColor, FVector4f(0.0f, 1.0f, 1.0f, 1.0f), TEXT("Static DDGI Diagnostic UploadedStateAlive"));
+        AddMBGIDiagnosticPass(GraphBuilder, View, ViewRect, SceneColor, FVector4f(0.0f, 1.0f, 1.0f, 1.0f), TEXT("Static DDGI Diagnostic UploadedStateAlive"));
         return;
     }
 
-    if (!Resources.SceneColor || !Resources.SceneDepthZ || !Resources.GBufferA)
+    if (!SceneColor || !SceneDepthZ || !GBufferA)
     {
         MBGIStaticDDGIRenderer::DebugLogSkip_RenderThread(TEXT("missing required SceneColor/SceneDepth/GBufferA resources. Forward shading or unsupported render path likely active."));
         return;
     }
 
-    const bool bHasGBufferC = Resources.GBufferC != nullptr;
-
-    const FIntRect ViewRect = View.ViewRect;
     if (ViewRect.IsEmpty())
     {
         return;
     }
 
+    const bool bHasGBufferC = GBufferC != nullptr;
+
     SCOPE_CYCLE_COUNTER(STAT_MovableBakedGI_ApplyPassSetup);
 
     FMovableBakedGIPluginPS::FParameters* Parameters = GraphBuilder.AllocParameters<FMovableBakedGIPluginPS::FParameters>();
-    Parameters->MBGI_SceneDepthZ = Resources.SceneDepthZ;
-    Parameters->MBGI_GBufferA = Resources.GBufferA;
-    // GBufferC can be unavailable in some editor/VR permutations. Normals remain required
-    // from GBufferA; base color falls back to white if GBufferC is not provided.
-    Parameters->MBGI_GBufferC = bHasGBufferC ? Resources.GBufferC : Resources.SceneColor;
+    Parameters->MBGI_SceneDepthZ = SceneDepthZ;
+    Parameters->MBGI_GBufferA = GBufferA;
+    // GBufferC can be unavailable in some editor/VR permutations. Normals remain required from
+    // GBufferA; base color falls back to GBufferA (a valid, non-aliasing SRV) and the shader uses
+    // white base color when MBGI_BlendParams.w == 0. Never fall back to SceneColor here — it is the
+    // render target, and binding it as an SRV would alias the RTV.
+    Parameters->MBGI_GBufferC = bHasGBufferC ? GBufferC : GBufferA;
     Parameters->MBGI_PointSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
     Parameters->MBGI_IrradianceA = State->IrradianceA;
     Parameters->MBGI_DistanceA = State->DistanceA;
     Parameters->MBGI_IrradianceB = State->IrradianceB.IsValid() ? State->IrradianceB : State->IrradianceA;
     Parameters->MBGI_DistanceB = State->DistanceB.IsValid() ? State->DistanceB : State->DistanceA;
+    const bool bHasProbeOffsets = State->ProbeOffsetTexture.IsValid();
+    Parameters->MBGI_ProbeOffsetTexture = bHasProbeOffsets ? State->ProbeOffsetTexture : State->IrradianceA;
+    Parameters->MBGI_HasProbeOffsets = bHasProbeOffsets ? 1 : 0;
     Parameters->MBGI_AtlasSampler = TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
 
     FVector4f Params = State->Params;
@@ -499,9 +509,19 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
     Parameters->MBGI_Params = Params;
     Parameters->MBGI_BlendParams = FVector4f(
         FMath::Clamp(State->BlendParams.X, 0.0f, 1.0f),
-        static_cast<float>(CVarMBGIDebug.GetValueOnRenderThread()),
+        static_cast<float>(DebugMode),
         CVarMBGIVisibility.GetValueOnRenderThread() != 0 ? 1.0f : 0.0f,
         bHasGBufferC ? 1.0f : 0.0f);
+    Parameters->MBGI_SkyLightParams = FVector4f(
+        FMath::Max(0.0f, State->SkyLightParams.X),
+        FMath::Max(0.0f, State->SkyLightParams.Y),
+        FMath::Max(0.0f, State->SkyLightParams.Z),
+        FMath::Max(0.0f, State->SkyLightParams.W));
+    Parameters->MBGI_SkyExcludeFromBox = FMath::Clamp(State->SkyExcludeFromBox, 0.0f, 1.0f);
+    const bool bHasRuntimeSky = State->RuntimeSkyTexture.IsValid();
+    Parameters->MBGI_RuntimeSkyTexture = bHasRuntimeSky ? State->RuntimeSkyTexture : State->IrradianceA;
+    Parameters->MBGI_RuntimeSkySampler = TStaticSamplerState<SF_Bilinear, AM_Wrap, AM_Clamp, AM_Clamp>::GetRHI();
+    Parameters->MBGI_HasRuntimeSky = bHasRuntimeSky ? 1 : 0;
     Parameters->MBGI_ProbeCountsAndMaxDistance = FVector4f(
         static_cast<float>(FMath::Max(1, State->ProbeCounts.X)),
         static_cast<float>(FMath::Max(1, State->ProbeCounts.Y)),
@@ -528,8 +548,8 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
     Parameters->MBGI_ClipToWorld = FMatrix44f(View.ViewMatrices.GetInvViewProjectionMatrix());
 
     Parameters->RenderTargets[0] = FRenderTargetBinding(
-        Resources.SceneColor,
-        CVarMBGIDebug.GetValueOnRenderThread() != 0 ? ERenderTargetLoadAction::ENoAction : ERenderTargetLoadAction::ELoad);
+        SceneColor,
+        DebugMode != 0 ? ERenderTargetLoadAction::ENoAction : ERenderTargetLoadAction::ELoad);
 
     const FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
     const TShaderMapRef<FMovableBakedGIPluginPS> PixelShader(ShaderMap);
@@ -543,7 +563,7 @@ void FMovableBakedGIRenderer::RenderDiffuseIndirectLight(
         PixelShader,
         Parameters,
         ViewRect,
-        CVarMBGIDebug.GetValueOnRenderThread() != 0
+        DebugMode != 0
             ? TStaticBlendState<>::GetRHI()
             : TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_One, BO_Add, BF_Zero, BF_One>::GetRHI(),
         TStaticRasterizerState<>::GetRHI(),

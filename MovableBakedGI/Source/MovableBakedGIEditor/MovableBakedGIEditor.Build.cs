@@ -17,6 +17,7 @@ public class MovableBakedGIEditor : ModuleRules
         PrivateDependencyModuleNames.AddRange(new[]
         {
             "UnrealEd",
+            "InputCore",          // EKeys (LeftMouseButton) for the volume handle press-select
             "Slate",
             "SlateCore",
             "PropertyEditor",
@@ -24,7 +25,10 @@ public class MovableBakedGIEditor : ModuleRules
             "AssetRegistry",
             "Projects",
             "RenderCore",
-            "RHI"
+            "RHI",
+            "ImageWrapper",
+            "MaterialBaking",     // IMaterialBakingModule - flatten material properties to average colors
+            "MaterialUtilities"   // FMaterialUtilities::SupportsExport gate
         });
     }
 }

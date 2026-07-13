@@ -11,6 +11,8 @@ AMovableBakedGIVolumeActor::AMovableBakedGIVolumeActor()
 
     BoundsPreview = CreateDefaultSubobject<UBoxComponent>(TEXT("DDGI Bounds Preview"));
     BoundsPreview->SetupAttachment(GIVolume);
+    // Match the Movable volume root; a Static child under a Movable parent triggers engine warnings.
+    BoundsPreview->SetMobility(EComponentMobility::Movable);
     BoundsPreview->SetCollisionEnabled(ECollisionEnabled::NoCollision);
     BoundsPreview->SetGenerateOverlapEvents(false);
     BoundsPreview->SetHiddenInGame(true);

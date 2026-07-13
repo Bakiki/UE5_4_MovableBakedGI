@@ -22,6 +22,8 @@ int64 UMBGIDDGIBakeSettings::ComputeSettingsHash() const
     HashValue(&ProbeCaptureCubeResolution, sizeof(ProbeCaptureCubeResolution));
     HashValue(&bProbeCaptureUsePathTracing, sizeof(bProbeCaptureUsePathTracing));
     HashValue(&ProbeCaptureSamplesPerProbe, sizeof(ProbeCaptureSamplesPerProbe));
+    HashValue(&bProbeCaptureDisablePostProcessing, sizeof(bProbeCaptureDisablePostProcessing));
+    HashValue(&bProbeCaptureExcludeSkeletalMeshes, sizeof(bProbeCaptureExcludeSkeletalMeshes));
     HashValue(&bProbeCaptureCorrectViewDepthToRayDistance, sizeof(bProbeCaptureCorrectViewDepthToRayDistance));
     HashValue(&ProbeCaptureMissDepthThresholdCm, sizeof(ProbeCaptureMissDepthThresholdCm));
     HashValue(&ProbeCaptureRadianceScale, sizeof(ProbeCaptureRadianceScale));

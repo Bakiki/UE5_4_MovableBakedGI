@@ -9,8 +9,18 @@
 #include "Containers/Ticker.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/SceneCaptureComponentCube.h"
+#include "Components/StaticMeshComponent.h"
+#include "IMaterialBakingModule.h"
+#include "MaterialBakingStructures.h"
+#include "MaterialShared.h"
+#include "MaterialUtilities.h"
+#include "Materials/MaterialInterface.h"
+#include "SceneTypes.h"
 #include "Engine/DirectionalLight.h"
 #include "Engine/TextureRenderTargetCube.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Kismet/KismetRenderingLibrary.h"
+#include "UObject/StrongObjectPtr.h"
 #include "Engine/Scene.h"
 #include "Engine/Light.h"
 #include "Engine/World.h"
@@ -18,12 +28,15 @@
 #include "HAL/FileManager.h"
 #include "HAL/PlatformTime.h"
 #include "GameFramework/Actor.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
 #include "MBGIDDGIBakeSettings.h"
 #include "MBGIStaticDDGIAsset.h"
 #include "Math/Float16Color.h"
 #include "Misc/Crc.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Modules/ModuleManager.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
 #include "TextureResource.h"
@@ -445,6 +458,182 @@ namespace MBGIStaticDDGIBaker
         return true;
     }
 
+    static uint8 TonemapProbePreviewToSRGB8(float LinearValue, float Exposure)
+    {
+        const float Exposed = FMath::Max(0.0f, LinearValue * FMath::Max(0.001f, Exposure));
+        const float Reinhard = Exposed / (1.0f + Exposed);
+        const float SRGB = FMath::Pow(FMath::Clamp(Reinhard, 0.0f, 1.0f), 1.0f / 2.2f);
+        return static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(SRGB * 255.0f), 0, 255));
+    }
+
+    static bool SampleProbeCaptureCubemapNearest(
+        const TArray<TArray<FFloat16Color>>& FacePixels,
+        int32 Resolution,
+        const FVector& Direction,
+        FLinearColor& OutColor)
+    {
+        if (FacePixels.Num() != 6 || Resolution <= 0)
+        {
+            return false;
+        }
+
+        const FVector D = Direction.GetSafeNormal(SMALL_NUMBER, FVector::ForwardVector);
+        const float AbsX = FMath::Abs(static_cast<float>(D.X));
+        const float AbsY = FMath::Abs(static_cast<float>(D.Y));
+        const float AbsZ = FMath::Abs(static_cast<float>(D.Z));
+
+        int32 FaceIndex = 0;
+        float FaceU = 0.0f;
+        float FaceV = 0.0f;
+
+        if (AbsX >= AbsY && AbsX >= AbsZ)
+        {
+            if (D.X >= 0.0)
+            {
+                FaceIndex = 0; // +X
+                FaceU = static_cast<float>(D.Y) / FMath::Max(AbsX, SMALL_NUMBER);
+                FaceV = static_cast<float>(D.Z) / FMath::Max(AbsX, SMALL_NUMBER);
+            }
+            else
+            {
+                FaceIndex = 1; // -X
+                FaceU = static_cast<float>(D.Y / D.X);
+                FaceV = static_cast<float>(D.Z) / FMath::Max(AbsX, SMALL_NUMBER);
+            }
+        }
+        else if (AbsY >= AbsX && AbsY >= AbsZ)
+        {
+            if (D.Y >= 0.0)
+            {
+                FaceIndex = 2; // +Y
+                FaceU = -static_cast<float>(D.X) / FMath::Max(AbsY, SMALL_NUMBER);
+                FaceV = static_cast<float>(D.Z) / FMath::Max(AbsY, SMALL_NUMBER);
+            }
+            else
+            {
+                FaceIndex = 3; // -Y
+                FaceU = static_cast<float>(D.X) / FMath::Max(AbsY, SMALL_NUMBER);
+                FaceV = static_cast<float>(D.Z) / FMath::Max(AbsY, SMALL_NUMBER);
+            }
+        }
+        else
+        {
+            if (D.Z >= 0.0)
+            {
+                FaceIndex = 4; // +Z
+                FaceU = static_cast<float>(D.X) / FMath::Max(AbsZ, SMALL_NUMBER);
+                FaceV = -static_cast<float>(D.Y) / FMath::Max(AbsZ, SMALL_NUMBER);
+            }
+            else
+            {
+                FaceIndex = 5; // -Z
+                FaceU = static_cast<float>(D.X) / FMath::Max(AbsZ, SMALL_NUMBER);
+                FaceV = static_cast<float>(D.Y) / FMath::Max(AbsZ, SMALL_NUMBER);
+            }
+        }
+
+        if (!FacePixels.IsValidIndex(FaceIndex) || FacePixels[FaceIndex].Num() != Resolution * Resolution)
+        {
+            return false;
+        }
+
+        const float PixelXFloat = ((FMath::Clamp(FaceU, -1.0f, 1.0f) + 1.0f) * 0.5f * static_cast<float>(Resolution)) - 0.5f;
+        const float PixelYFloat = ((1.0f - FMath::Clamp(FaceV, -1.0f, 1.0f)) * 0.5f * static_cast<float>(Resolution)) - 0.5f;
+        const int32 PixelX = FMath::Clamp(FMath::RoundToInt(PixelXFloat), 0, Resolution - 1);
+        const int32 PixelY = FMath::Clamp(FMath::RoundToInt(PixelYFloat), 0, Resolution - 1);
+        OutColor = FLinearColor(FacePixels[FaceIndex][PixelY * Resolution + PixelX]);
+        return true;
+    }
+
+    static bool WriteProbeCaptureDebugJPG(
+        const TArray<TArray<FFloat16Color>>& FacePixels,
+        int32 Resolution,
+        int32 ProbeLinear,
+        const FVector& ProbeWorld,
+        const FString& OutputDirectory,
+        float Exposure)
+    {
+        if (FacePixels.Num() != 6 || Resolution <= 0 || OutputDirectory.IsEmpty())
+        {
+            return false;
+        }
+
+        for (const TArray<FFloat16Color>& Face : FacePixels)
+        {
+            if (Face.Num() != Resolution * Resolution)
+            {
+                return false;
+            }
+        }
+
+        IFileManager::Get().MakeDirectory(*OutputDirectory, true);
+
+        // Export a stitched equirectangular/lat-long preview, not six separate face planes.
+        // The JPG is intentionally 8-bit tonemapped debug output; HDR/RGBA16F data still feeds RayData directly.
+        const int32 OutputWidth = FMath::Max(16, Resolution * 4);
+        const int32 OutputHeight = FMath::Max(8, Resolution * 2);
+
+        TArray<FColor> PreviewPixels;
+        PreviewPixels.SetNumZeroed(OutputWidth * OutputHeight);
+
+        for (int32 Y = 0; Y < OutputHeight; ++Y)
+        {
+            const float V = (static_cast<float>(Y) + 0.5f) / static_cast<float>(OutputHeight);
+            const float Latitude = (0.5f - V) * UE_PI;
+            const float CosLatitude = FMath::Cos(Latitude);
+            const float SinLatitude = FMath::Sin(Latitude);
+
+            for (int32 X = 0; X < OutputWidth; ++X)
+            {
+                const float U = (static_cast<float>(X) + 0.5f) / static_cast<float>(OutputWidth);
+                const float Longitude = (U - 0.5f) * 2.0f * UE_PI;
+                const FVector Direction(
+                    CosLatitude * FMath::Cos(Longitude),
+                    CosLatitude * FMath::Sin(Longitude),
+                    SinLatitude);
+
+                FLinearColor LinearColor = FLinearColor::Black;
+                SampleProbeCaptureCubemapNearest(FacePixels, Resolution, Direction, LinearColor);
+
+                FColor& Dest = PreviewPixels[Y * OutputWidth + X];
+                Dest.R = TonemapProbePreviewToSRGB8(LinearColor.R, Exposure);
+                Dest.G = TonemapProbePreviewToSRGB8(LinearColor.G, Exposure);
+                Dest.B = TonemapProbePreviewToSRGB8(LinearColor.B, Exposure);
+                Dest.A = 255;
+            }
+        }
+
+        IImageWrapperModule& ImageWrapperModule = FModuleManager::LoadModuleChecked<IImageWrapperModule>(FName(TEXT("ImageWrapper")));
+        const TSharedPtr<IImageWrapper> ImageWrapper = ImageWrapperModule.CreateImageWrapper(EImageFormat::JPEG);
+        if (!ImageWrapper.IsValid())
+        {
+            return false;
+        }
+
+        if (!ImageWrapper->SetRaw(PreviewPixels.GetData(), PreviewPixels.Num() * sizeof(FColor), OutputWidth, OutputHeight, ERGBFormat::BGRA, 8))
+        {
+            return false;
+        }
+
+        const TArray64<uint8>& CompressedData64 = ImageWrapper->GetCompressed(90);
+        if (CompressedData64.Num() <= 0 || CompressedData64.Num() > MAX_int32)
+        {
+            return false;
+        }
+
+        TArray<uint8> CompressedData;
+        CompressedData.Append(CompressedData64.GetData(), static_cast<int32>(CompressedData64.Num()));
+
+        const FString Filename = OutputDirectory / FString::Printf(
+            TEXT("Probe_%06d_X%.0f_Y%.0f_Z%.0f_LatLong_RGB8.jpg"),
+            ProbeLinear,
+            ProbeWorld.X,
+            ProbeWorld.Y,
+            ProbeWorld.Z);
+
+        return FFileHelper::SaveArrayToFile(CompressedData, *Filename);
+    }
+
     static float GetLocalLightAttenuation(float DistanceCm, float RadiusCm)
     {
         if (RadiusCm <= KINDA_SMALL_NUMBER || DistanceCm >= RadiusCm)
@@ -556,6 +745,163 @@ namespace MBGIStaticDDGIBaker
 
                 OutLights.Add(Sample);
             }
+        }
+    }
+
+    // Flattens a material's base colour + emissive to a single average linear colour (game thread, editor
+    // only). Robust to any material graph via the MaterialBaking module. Base colour is baked sRGB so it is
+    // decoded to linear before averaging; emissive is read as true HDR.
+    static bool GetAverageMaterialColor(const UMaterialInterface* InMaterial, FVector3f& OutBaseColor, FVector3f& OutEmissive)
+    {
+        OutBaseColor = FVector3f(0.5f, 0.5f, 0.5f);
+        OutEmissive = FVector3f(0.0f, 0.0f, 0.0f);
+        if (!InMaterial || !IsInGameThread())
+        {
+            return false;
+        }
+
+        UMaterialInterface* Material = const_cast<UMaterialInterface*>(InMaterial); // baker requires non-const
+        const FIntPoint BakeSize(16, 16);
+
+        FMeshData Mesh;
+        Mesh.MeshDescription = nullptr; // null => a flat full-UV quad is rendered
+        Mesh.TextureCoordinateBox = FBox2D(FVector2D(0.0, 0.0), FVector2D(1.0, 1.0));
+        Mesh.TextureCoordinateIndex = 0;
+
+        FMaterialData Mat;
+        Mat.Material = Material;
+        Mat.BlendMode = Material->GetBlendMode();
+        Mat.bPerformBorderSmear = false;
+        Mat.bPerformShrinking = false;
+
+        // Always request base colour + emissive. The IsPropertyActive/SupportsExport gate was too strict
+        // (it dropped some materials to grey); the baker returns sensible data for any material graph.
+        Mat.PropertySizes.Add(MP_BaseColor, BakeSize);
+        Mat.PropertySizes.Add(MP_EmissiveColor, BakeSize);
+
+        IMaterialBakingModule& Baker = FModuleManager::Get().LoadModuleChecked<IMaterialBakingModule>("MaterialBaking");
+        Baker.SetEmissiveHDR(true);
+
+        TArray<FMeshData*> MeshPtrs;
+        MeshPtrs.Add(&Mesh);
+        TArray<FMaterialData*> MatPtrs;
+        MatPtrs.Add(&Mat);
+        TArray<FBakeOutput> Out;
+        Baker.BakeMaterials(MatPtrs, MeshPtrs, Out); // synchronous; compiles + flushes internally
+        if (Out.Num() == 0)
+        {
+            return false;
+        }
+        const FBakeOutput& Bake = Out[0];
+
+        if (const TArray<FColor>* Px = Bake.PropertyData.Find(MP_BaseColor))
+        {
+            if (Px->Num() > 0)
+            {
+                FLinearColor Sum(0.0f, 0.0f, 0.0f, 0.0f);
+                for (const FColor& C : *Px)
+                {
+                    Sum += FLinearColor(C); // FColor -> FLinearColor decodes sRGB
+                }
+                const FLinearColor Avg = Sum * (1.0f / (float)Px->Num());
+                OutBaseColor = FVector3f(Avg.R, Avg.G, Avg.B);
+            }
+        }
+
+        if (const TArray<FFloat16Color>* Hdr = Bake.HDRPropertyData.Find(MP_EmissiveColor))
+        {
+            if (Hdr->Num() > 0)
+            {
+                FVector3f Sum(0.0f, 0.0f, 0.0f);
+                for (const FFloat16Color& C : *Hdr)
+                {
+                    Sum += FVector3f(C.R.GetFloat(), C.G.GetFloat(), C.B.GetFloat());
+                }
+                OutEmissive = Sum * (1.0f / (float)Hdr->Num());
+            }
+        }
+        return true;
+    }
+
+    // Builds per-material average base colour + emissive maps for every material used by visible static
+    // meshes in the world (deduplicated, so each material is flattened once).
+    static void BuildMaterialColorMaps(UWorld* World, float DiffuseBoost, float ColorSelfEmission, TMap<const UMaterialInterface*, FVector3f>& OutAlbedo, TMap<const UMaterialInterface*, FVector3f>& OutEmissive)
+    {
+        OutAlbedo.Reset();
+        OutEmissive.Reset();
+        if (!World)
+        {
+            return;
+        }
+
+        TSet<UMaterialInterface*> UniqueMaterials;
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            AActor* Actor = *It;
+            if (!Actor)
+            {
+                continue;
+            }
+            TArray<UStaticMeshComponent*> Components;
+            Actor->GetComponents<UStaticMeshComponent>(Components);
+            for (UStaticMeshComponent* Component : Components)
+            {
+                if (!Component || !Component->IsVisible())
+                {
+                    continue;
+                }
+                const int32 NumMaterials = Component->GetNumMaterials();
+                for (int32 M = 0; M < NumMaterials; ++M)
+                {
+                    if (UMaterialInterface* Material = Component->GetMaterial(M))
+                    {
+                        UniqueMaterials.Add(Material);
+                    }
+                }
+            }
+        }
+
+        // Diffuse (colour) boost: scale the propagation albedo so a few-bounce solution recovers the lively
+        // inter-reflection that physically-dark materials starve, keeping hue. Clamp below 1.0 per channel so
+        // the multi-bounce loop stays energy-stable (albedo >= 1 diverges over up to 16 bounces).
+        const float Boost = FMath::Max(1.0f, DiffuseBoost);
+        const float MaxBounceAlbedo = 0.9f;
+        const float SelfEmission = FMath::Max(0.0f, ColorSelfEmission);
+        for (UMaterialInterface* Material : UniqueMaterials)
+        {
+            FVector3f Albedo, Emissive;
+            GetAverageMaterialColor(Material, Albedo, Emissive);
+            const FVector3f RawAlbedo(FMath::Max(0.0f, Albedo.X), FMath::Max(0.0f, Albedo.Y), FMath::Max(0.0f, Albedo.Z));
+
+            // Tiny self-emission floor tinted by the true (unboosted) base colour, normalised to its brightest
+            // channel so the floor magnitude is `SelfEmission` regardless of how dark the material is. This
+            // lifts light-starved recesses off pure black with the surface's own hue; it bounces too.
+            const float MaxChannel = FMath::Max3(RawAlbedo.X, RawAlbedo.Y, RawAlbedo.Z);
+            const FVector3f Hue = MaxChannel > 1e-4f ? RawAlbedo / MaxChannel : FVector3f(1.0f, 1.0f, 1.0f);
+            Emissive += Hue * SelfEmission;
+
+            OutAlbedo.Add(Material, FVector3f(
+                FMath::Min(RawAlbedo.X * Boost, MaxBounceAlbedo),
+                FMath::Min(RawAlbedo.Y * Boost, MaxBounceAlbedo),
+                FMath::Min(RawAlbedo.Z * Boost, MaxBounceAlbedo)));
+            OutEmissive.Add(Material, Emissive);
+        }
+
+        // Diagnostic: is the flatten producing real per-material colours, or grey? Albedos below are already
+        // boosted+clamped (propagation albedo), so they should read notably brighter than the raw base colours.
+        UE_LOG(LogTemp, Display, TEXT("MBGI DXR material flatten: %d unique materials (diffuse boost x%.2f, clamp %.2f, self-emission %.3f)."),
+            OutAlbedo.Num(), Boost, MaxBounceAlbedo, SelfEmission);
+        int32 Logged = 0;
+        for (const TPair<const UMaterialInterface*, FVector3f>& Pair : OutAlbedo)
+        {
+            if (Logged++ >= 12)
+            {
+                break;
+            }
+            const FVector3f A = Pair.Value;
+            const FVector3f E = OutEmissive.FindRef(Pair.Key);
+            UE_LOG(LogTemp, Display, TEXT("  mat '%s' albedo=(%.3f,%.3f,%.3f) emissive=(%.3f,%.3f,%.3f)"),
+                Pair.Key ? *Pair.Key->GetName() : TEXT("null"), A.X, A.Y, A.Z, E.X, E.Y, E.Z);
         }
     }
 
@@ -929,12 +1275,22 @@ namespace MBGIStaticDDGIBaker
 
             ProbeWorkStats.SetNumZeroed(ProbeWorkItems.Num());
             CaptureResolution = Settings ? FMath::Clamp(Settings->ProbeCaptureCubeResolution, 4, 16) : 8;
-            ProbesPerEditorTick = Settings ? FMath::Clamp(Settings->ProbeCaptureProbesPerEditorTick, 1, 16) : 1;
-            SamplesPerProbe = 1;
+            bUsePathTracing = Settings ? Settings->bProbeCaptureUsePathTracing : false;
+            SamplesPerProbe = bUsePathTracing && Settings ? FMath::Clamp(Settings->ProbeCaptureSamplesPerProbe, 1, 64) : 1;
+            // PathTracing accumulation is advanced one capture/sample per editor tick. Processing more
+            // than one probe per tick would collapse accumulation back into a blocking one-frame bake.
+            ProbesPerEditorTick = bUsePathTracing ? 1 : (Settings ? FMath::Clamp(Settings->ProbeCaptureProbesPerEditorTick, 1, 16) : 1);
+            bDisablePostProcessing = Settings ? Settings->bProbeCaptureDisablePostProcessing : true;
+            bExcludeSkeletalMeshes = Settings ? Settings->bProbeCaptureExcludeSkeletalMeshes : true;
             MaxTraceDistance = Settings ? FMath::Max(100.0f, Settings->MaxTraceDistanceCm) : 10000.0f;
             MissDepthThreshold = Settings ? FMath::Clamp(Settings->ProbeCaptureMissDepthThresholdCm, 1000.0f, 65504.0f) : 65000.0f;
             RadianceScale = Settings ? FMath::Max(0.0f, Settings->ProbeCaptureRadianceScale) : 1.0f;
+            bExportDebugJPG = Settings ? Settings->bExportProbeCaptureDebugJPG : false;
+            DebugJPGMaxCount = Settings ? FMath::Max(0, Settings->ProbeCaptureDebugJPGMaxCount) : 0;
+            DebugJPGEveryNthProbe = Settings ? FMath::Clamp(Settings->ProbeCaptureDebugJPGEveryNthProbe, 1, 1024) : 1;
+            DebugJPGExposure = Settings ? FMath::Clamp(Settings->ProbeCaptureDebugJPGExposure, 0.01f, 64.0f) : 1.0f;
             ProgressLogStep = FMath::Max(1, ProbeWorkItems.Num() / 20);
+            CaptureRotation = BakedVolumeTransform.GetRotation().GetNormalized();
         }
 
         ~FEditorProbeCubeCaptureTickBakeSession()
@@ -992,16 +1348,64 @@ namespace MBGIStaticDDGIBaker
             CaptureComponent->CaptureSource = SCS_SceneColorSceneDepth;
             CaptureComponent->bCaptureEveryFrame = false;
             CaptureComponent->bCaptureOnMovement = false;
-            CaptureComponent->bAlwaysPersistRenderingState = false;
+            // Required for UE 5.4 SceneCaptureCube + PathTracing: keep a stable capture basis.
+            // RayData directions below are rotated with the same CaptureRotation.
+            CaptureComponent->bCaptureRotation = true;
+            CaptureComponent->bAlwaysPersistRenderingState = bUsePathTracing;
             CaptureComponent->MaxViewDistanceOverride = MaxTraceDistance;
-            CaptureComponent->ShowFlags.SetPathTracing(false);
+            CaptureComponent->ShowFlags.SetPathTracing(bUsePathTracing);
+            if (bDisablePostProcessing)
+            {
+                // Capture raw scene radiance instead of view-dependent exposure/tonemap. This prevents
+                // dark corners from being brightened by Eye Adaptation before they are baked into GI.
+                CaptureComponent->ShowFlags.SetPostProcessing(false);
+                CaptureComponent->ShowFlags.SetEyeAdaptation(false);
+            }
             CaptureComponent->RegisterComponentWithWorld(WorldPtr);
 
+            if (bExcludeSkeletalMeshes)
+            {
+                for (TActorIterator<AActor> It(WorldPtr); It; ++It)
+                {
+                    AActor* Actor = *It;
+                    if (!Actor || Actor == CaptureActor)
+                    {
+                        continue;
+                    }
+
+                    TArray<USkeletalMeshComponent*> SkeletalMeshComponents;
+                    Actor->GetComponents<USkeletalMeshComponent>(SkeletalMeshComponents);
+                    for (USkeletalMeshComponent* SkeletalMeshComponent : SkeletalMeshComponents)
+                    {
+                        if (SkeletalMeshComponent)
+                        {
+                            CaptureComponent->HideComponent(SkeletalMeshComponent);
+                            ++ExcludedSkeletalMeshComponentCount;
+                        }
+                    }
+                }
+            }
+
+            if (bExportDebugJPG)
+            {
+                const FString AssetName = Asset.IsValid() ? Asset->GetName().Replace(TEXT("/"), TEXT("_")) : TEXT("UnknownAsset");
+                const FString Timestamp = FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S"));
+                DebugJPGOutputDirectory = FPaths::ProjectSavedDir() / TEXT("MovableBakedGI") / TEXT("ProbeCaptureDebug") / FString::Printf(TEXT("%s_State_%02d_%s"), *AssetName, StateIndex, *Timestamp);
+                IFileManager::Get().MakeDirectory(*DebugJPGOutputDirectory, true);
+            }
+
             UE_LOG(LogTemp, Display,
-                TEXT("MBGI Editor Probe Cube Capture RGBA: tick-sliced SceneCapture start. sharedRT=1 sharedComponent=1 immediateReadback=1 resolution=%d probesPerEditorTick=%d samples=1 PathTracing=off probes=%d."),
+                TEXT("MBGI Editor Probe Cube Capture RGBA: tick-sliced SceneCapture start. sharedRT=1 sharedComponent=1 immediateReadback=1 resolution=%d probesPerEditorTick=%d samplesPerProbe=%d PathTracing=%s captureRotation=on postProcess=%s excludedSkeletalComponents=%d probes=%d debugJPG=%s max=%s everyNth=%d."),
                 CaptureResolution,
                 ProbesPerEditorTick,
-                ProbeWorkItems.Num());
+                SamplesPerProbe,
+                bUsePathTracing ? TEXT("on") : TEXT("off"),
+                bDisablePostProcessing ? TEXT("off") : TEXT("on"),
+                ExcludedSkeletalMeshComponentCount,
+                ProbeWorkItems.Num(),
+                bExportDebugJPG ? TEXT("on") : TEXT("off"),
+                DebugJPGMaxCount > 0 ? *FString::FromInt(DebugJPGMaxCount) : TEXT("all"),
+                DebugJPGEveryNthProbe);
 
             OutMessage = FText::FromString(FString::Printf(
                 TEXT("Started tick-sliced Editor Probe Cube Capture bake: %d probes, %d probe(s)/editor tick. Output Log prints progress."),
@@ -1024,14 +1428,27 @@ namespace MBGIStaticDDGIBaker
             }
 
             const int32 StartWorkIndex = CurrentWorkIndex;
-            const int32 WorkEnd = FMath::Min(CurrentWorkIndex + ProbesPerEditorTick, ProbeWorkItems.Num());
-            for (; CurrentWorkIndex < WorkEnd; ++CurrentWorkIndex)
+
+            if (bUsePathTracing)
             {
                 FText ProbeError;
-                if (!ProcessProbe(CurrentWorkIndex, ProbeError))
+                if (!ProcessPathTracedProbeSampleTick(CurrentWorkIndex, ProbeError))
                 {
                     FinishFailure(ProbeError);
                     return false;
+                }
+            }
+            else
+            {
+                const int32 WorkEnd = FMath::Min(CurrentWorkIndex + ProbesPerEditorTick, ProbeWorkItems.Num());
+                for (; CurrentWorkIndex < WorkEnd; ++CurrentWorkIndex)
+                {
+                    FText ProbeError;
+                    if (!ProcessProbe(CurrentWorkIndex, ProbeError))
+                    {
+                        FinishFailure(ProbeError);
+                        return false;
+                    }
                 }
             }
 
@@ -1044,16 +1461,28 @@ namespace MBGIStaticDDGIBaker
             if (StartWorkIndex == 0 || (CurrentWorkIndex % ProgressLogStep) == 0)
             {
                 UE_LOG(LogTemp, Display,
-                    TEXT("MBGI Editor Probe Cube Capture RGBA: tick progress %d/%d probes. This bake is intentionally yielding to the editor between ticks."),
+                    TEXT("MBGI Editor Probe Cube Capture RGBA: tick progress %d/%d probes sample=%d/%d PathTracing=%s. This bake is intentionally yielding to the editor between ticks."),
                     CurrentWorkIndex,
-                    ProbeWorkItems.Num());
+                    ProbeWorkItems.Num(),
+                    CurrentProbeSampleIndex,
+                    SamplesPerProbe,
+                    bUsePathTracing ? TEXT("on") : TEXT("off"));
             }
 
             return true;
         }
 
     private:
-        bool ProcessProbe(int32 WorkIndex, FText& OutError)
+        bool ShouldExportDebugJPG(int32 ProbeLinear) const
+        {
+            return bExportDebugJPG
+                && (DebugJPGMaxCount <= 0 || DebugJPGExportedCount < DebugJPGMaxCount)
+                && !DebugJPGOutputDirectory.IsEmpty()
+                && DebugJPGEveryNthProbe > 0
+                && (ProbeLinear % DebugJPGEveryNthProbe) == 0;
+        }
+
+        bool ReadbackAndIntegrateCapturedProbe(int32 WorkIndex, FText& OutError)
         {
             UMBGIStaticDDGIAsset* AssetPtr = Asset.Get();
             FMBGIDDGIState* State = AssetPtr ? AssetPtr->GetMutableState(StateIndex) : nullptr;
@@ -1070,13 +1499,6 @@ namespace MBGIStaticDDGIBaker
             TArray<FProbeRayDataSample> RayData;
             RayData.Reserve(CaptureResolution * CaptureResolution * 6);
 
-            CaptureActor->SetActorLocation(WorkItem.ProbeWorld);
-            CaptureComponent->SetWorldLocation(WorkItem.ProbeWorld);
-
-            // One capture for this probe, in this editor tick. The shared target is read immediately before the next probe can overwrite it.
-            CaptureComponent->CaptureScene();
-            FlushRenderingCommands();
-
             const bool bReadSucceeded = ReadProbeCaptureCubeFaces(CaptureTarget, CaptureResolution, FacePixelBuffers);
             if (!bReadSucceeded)
             {
@@ -1084,6 +1506,25 @@ namespace MBGIStaticDDGIBaker
                     TEXT("Editor Probe Cube Capture failed: could not read cube faces for probe %d."),
                     WorkItem.ProbeLinear));
                 return false;
+            }
+
+            if (ShouldExportDebugJPG(WorkItem.ProbeLinear))
+            {
+                if (WriteProbeCaptureDebugJPG(FacePixelBuffers, CaptureResolution, WorkItem.ProbeLinear, WorkItem.ProbeWorld, DebugJPGOutputDirectory, DebugJPGExposure))
+                {
+                    ++DebugJPGExportedCount;
+                    UE_LOG(LogTemp, Display, TEXT("MBGI Probe Capture Debug JPG: exported probe %d preview %d/%s to %s"),
+                        WorkItem.ProbeLinear,
+                        DebugJPGExportedCount,
+                        DebugJPGMaxCount > 0 ? *FString::FromInt(DebugJPGMaxCount) : TEXT("all"),
+                        *DebugJPGOutputDirectory);
+                }
+                else
+                {
+                    UE_LOG(LogTemp, Warning, TEXT("MBGI Probe Capture Debug JPG: failed to export probe %d preview to %s"),
+                        WorkItem.ProbeLinear,
+                        *DebugJPGOutputDirectory);
+                }
             }
 
             const ECubeFace Faces[6] =
@@ -1100,7 +1541,8 @@ namespace MBGIStaticDDGIBaker
             {
                 const ECubeFace Face = Faces[FaceIndex];
                 const TArray<FFloat16Color>& FacePixels = FacePixelBuffers[FaceIndex];
-                const FVector FaceForward = GetCubeFaceForward(Face);
+                const FVector LocalFaceForward = GetCubeFaceForward(Face);
+                const FVector FaceForward = CaptureRotation.RotateVector(LocalFaceForward).GetSafeNormal(SMALL_NUMBER, FVector::ForwardVector);
 
                 for (int32 Y = 0; Y < CaptureResolution; ++Y)
                 {
@@ -1108,7 +1550,8 @@ namespace MBGIStaticDDGIBaker
                     {
                         const int32 PixelIndex = Y * CaptureResolution + X;
                         const FLinearColor PixelColor(FacePixels[PixelIndex]);
-                        const FVector WorldDirection = GetCubeFacePixelDirection(Face, X, Y, CaptureResolution);
+                        const FVector LocalDirection = GetCubeFacePixelDirection(Face, X, Y, CaptureResolution);
+                        const FVector WorldDirection = CaptureRotation.RotateVector(LocalDirection).GetSafeNormal(SMALL_NUMBER, FVector::UpVector);
 
                         FLinearColor Radiance(PixelColor.R, PixelColor.G, PixelColor.B, 1.0f);
                         Radiance *= RadianceScale;
@@ -1159,6 +1602,64 @@ namespace MBGIStaticDDGIBaker
             UpdateProbeFromRayData(State, WorkItem, RayData, WorkStats);
             return true;
         }
+
+        bool ProcessPathTracedProbeSampleTick(int32 WorkIndex, FText& OutError)
+        {
+            if (WorkIndex < 0 || WorkIndex >= ProbeWorkItems.Num())
+            {
+                return true;
+            }
+
+            const FProbeBakeWorkItem& WorkItem = ProbeWorkItems[WorkIndex];
+            if (CurrentProbeSampleIndex == 0)
+            {
+                const FRotator CaptureRotator = CaptureRotation.Rotator();
+                CaptureActor->SetActorLocationAndRotation(WorkItem.ProbeWorld, CaptureRotator);
+                CaptureComponent->SetWorldLocationAndRotation(WorkItem.ProbeWorld, CaptureRotator);
+                // UE 5.4 USceneCaptureComponentCube has no bCameraCutThisFrame member.
+                // Probe movement is isolated by tick-sliced sampling and readback after SamplesPerProbe.
+            }
+
+            // PathTracing needs real editor ticks to accumulate. Do exactly one capture/sample per tick;
+            // readback and DDGI integration happen only after SamplesPerProbe has been reached.
+            CaptureComponent->CaptureScene();
+            FlushRenderingCommands();
+            ++CurrentProbeSampleIndex;
+
+            if (CurrentProbeSampleIndex < SamplesPerProbe)
+            {
+                return true;
+            }
+
+            if (!ReadbackAndIntegrateCapturedProbe(WorkIndex, OutError))
+            {
+                return false;
+            }
+
+            CurrentProbeSampleIndex = 0;
+            ++CurrentWorkIndex;
+            return true;
+        }
+
+        bool ProcessProbe(int32 WorkIndex, FText& OutError)
+        {
+            if (WorkIndex < 0 || WorkIndex >= ProbeWorkItems.Num())
+            {
+                return true;
+            }
+
+            const FProbeBakeWorkItem& WorkItem = ProbeWorkItems[WorkIndex];
+            const FRotator CaptureRotator = CaptureRotation.Rotator();
+            CaptureActor->SetActorLocationAndRotation(WorkItem.ProbeWorld, CaptureRotator);
+            CaptureComponent->SetWorldLocationAndRotation(WorkItem.ProbeWorld, CaptureRotator);
+
+            // Raster path: one capture/readback/integration in this tick. PathTracing uses ProcessPathTracedProbeSampleTick instead.
+            CaptureComponent->CaptureScene();
+            FlushRenderingCommands();
+
+            return ReadbackAndIntegrateCapturedProbe(WorkIndex, OutError);
+        }
+
 
         void UpdateProbeFromRayData(FMBGIDDGIState* State, const FProbeBakeWorkItem& WorkItem, const TArray<FProbeRayDataSample>& RayData, FBakeWorkStats& WorkStats)
         {
@@ -1311,15 +1812,20 @@ namespace MBGIStaticDDGIBaker
             }
 
             const double BakeSeconds = FPlatformTime::Seconds() - BakeStartSeconds;
+            const TCHAR* CaptureBackendName = bUsePathTracing
+                ? TEXT("Editor Path-Traced Probe Cube Capture RGBA Tick-Sliced")
+                : TEXT("Editor Raster Probe Cube Capture RGBA Tick-Sliced");
             if (Settings->bLogBakeStats)
             {
                 UE_LOG(LogTemp, Display,
-                    TEXT("MBGI Static DDGI Bake Stats: state=%d backend=Editor Raster Probe Cube Capture RGBA Tick-Sliced probes=%d cpuMode=editor tick-sliced seconds=%.3f lights=%d ignoredSkeletal=%d irradianceSamples=%lld fireflyClamps=%lld distanceRays=%lld distanceHits=%lld avgIrrLum=%.6f minIrrLum=%.6f maxIrrLum=%.6f avgHitRatio=%.4f invalid=%lld"),
+                    TEXT("MBGI Static DDGI Bake Stats: state=%d backend=%s probes=%d cpuMode=editor tick-sliced seconds=%.3f lights=%d ignoredSkeletal=%d captureExcludedSkeletal=%d irradianceSamples=%lld fireflyClamps=%lld distanceRays=%lld distanceHits=%lld avgIrrLum=%.6f minIrrLum=%.6f maxIrrLum=%.6f avgHitRatio=%.4f invalid=%lld"),
                     StateIndex,
+                    CaptureBackendName,
                     ProbeWorkItems.Num(),
                     BakeSeconds,
                     LightCount,
                     IgnoredSkeletalMeshComponentCount,
+                    ExcludedSkeletalMeshComponentCount,
                     IrradianceSampleCount,
                     FireflyClampCount,
                     DistanceRayCount,
@@ -1335,7 +1841,7 @@ namespace MBGIStaticDDGIBaker
             {
                 const FString Json = BuildBakeStatsJson(
                     StateIndex,
-                    TEXT("Editor Raster Probe Cube Capture RGBA Tick-Sliced"),
+                    CaptureBackendName,
                     Counts,
                     IrradianceAtlasSize,
                     DistanceAtlasSize,
@@ -1353,8 +1859,18 @@ namespace MBGIStaticDDGIBaker
             }
 
             UE_LOG(LogTemp, Display,
-                TEXT("MBGI Editor Probe Cube Capture RGBA Tick-Sliced: completed %d probes. Capture work was split across editor ticks instead of one blocking frame."),
-                ProbeWorkItems.Num());
+                TEXT("MBGI Editor Probe Cube Capture RGBA Tick-Sliced: completed %d probes with %s, samplesPerProbe=%d, postProcess=%s. Capture work was split across editor ticks instead of one blocking frame."),
+                ProbeWorkItems.Num(),
+                bUsePathTracing ? TEXT("PathTracing") : TEXT("Raster"),
+                SamplesPerProbe,
+                bDisablePostProcessing ? TEXT("off") : TEXT("on"));
+
+            if (bExportDebugJPG)
+            {
+                UE_LOG(LogTemp, Display, TEXT("MBGI Probe Capture Debug JPG: exported %d preview(s) to %s"),
+                    DebugJPGExportedCount,
+                    *DebugJPGOutputDirectory);
+            }
 
             CleanupCaptureResources();
             bFinished = true;
@@ -1429,6 +1945,7 @@ namespace MBGIStaticDDGIBaker
         int32 IgnoredSkeletalMeshComponentCount = 0;
         double BakeStartSeconds = 0.0;
         int32 CurrentWorkIndex = 0;
+        int32 CurrentProbeSampleIndex = 0;
         int32 CaptureResolution = 8;
         int32 SamplesPerProbe = 1;
         int32 ProbesPerEditorTick = 1;
@@ -1436,6 +1953,17 @@ namespace MBGIStaticDDGIBaker
         float MaxTraceDistance = 10000.0f;
         float MissDepthThreshold = 65000.0f;
         float RadianceScale = 1.0f;
+        FQuat CaptureRotation = FQuat::Identity;
+        bool bUsePathTracing = false;
+        bool bDisablePostProcessing = true;
+        bool bExcludeSkeletalMeshes = true;
+        int32 ExcludedSkeletalMeshComponentCount = 0;
+        bool bExportDebugJPG = false;
+        int32 DebugJPGMaxCount = 0;
+        int32 DebugJPGEveryNthProbe = 1;
+        int32 DebugJPGExportedCount = 0;
+        float DebugJPGExposure = 1.0f;
+        FString DebugJPGOutputDirectory;
         bool bFinished = false;
 
         UTextureRenderTargetCube* CaptureTarget = nullptr;
@@ -1835,198 +2363,8 @@ bool FMovableBakedGIVolumeBaker::BakeState(UMovableBakedGIVolumeComponent* Compo
         }
     };
 
-    auto BakeProbeCubeCaptureRayData = [&]() -> bool
-    {
-        if (!World)
-        {
-            OutMessage = FText::FromString(TEXT("Editor Probe Cube Capture failed: missing World."));
-            return false;
-        }
-
-        const int32 CaptureResolution = FMath::Clamp(Settings->ProbeCaptureCubeResolution, 4, 16);
-        // UE 5.4 D3D12 descriptor heaps OOM when PathTracing is enabled on SceneCaptureCube,
-        // even with one reused component and no persistent ViewState. This safe backend is raster SceneCapture only.
-        const int32 RequestedSamplesPerProbe = FMath::Clamp(Settings->ProbeCaptureSamplesPerProbe, 1, 4);
-        const int32 SamplesPerProbe = 1;
-        const bool bUsePathTracing = false;
-        const float MaxTraceDistance = FMath::Max(100.0f, Settings->MaxTraceDistanceCm);
-        const float MissDepthThreshold = FMath::Clamp(Settings->ProbeCaptureMissDepthThresholdCm, 1000.0f, 65504.0f);
-        const float RadianceScale = FMath::Max(0.0f, Settings->ProbeCaptureRadianceScale);
-
-        UTextureRenderTargetCube* CaptureTarget = NewObject<UTextureRenderTargetCube>(GetTransientPackage(), NAME_None, RF_Transient);
-        if (!CaptureTarget)
-        {
-            OutMessage = FText::FromString(TEXT("Editor Probe Cube Capture failed: could not allocate TextureRenderTargetCube."));
-            return false;
-        }
-
-        // Keep exactly one small cube render target and one SceneCaptureCube component for the entire bake.
-        // CaptureScene() overwrites this shared target for the current probe; all six faces are read back
-        // immediately before the capture actor is moved to the next probe. This avoids per-probe RT/component
-        // allocation and avoids descriptor heap churn. PathTracing is intentionally disabled.
-        CaptureTarget->ClearColor = FLinearColor::Black;
-        CaptureTarget->Init(CaptureResolution, PF_FloatRGBA);
-        CaptureTarget->UpdateResourceImmediate(true);
-
-        FActorSpawnParameters SpawnParameters;
-        SpawnParameters.ObjectFlags |= RF_Transient;
-        SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-
-        AActor* CaptureActor = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform::Identity, SpawnParameters);
-        if (!CaptureActor)
-        {
-            OutMessage = FText::FromString(TEXT("Editor Probe Cube Capture failed: could not spawn transient capture actor."));
-            return false;
-        }
-
-        USceneCaptureComponentCube* CaptureComponent = NewObject<USceneCaptureComponentCube>(CaptureActor, TEXT("MBGIProbeCubeCapture"));
-        if (!CaptureComponent)
-        {
-            CaptureActor->Destroy();
-            FlushRenderingCommands();
-            OutMessage = FText::FromString(TEXT("Editor Probe Cube Capture failed: could not allocate SceneCaptureComponentCube."));
-            return false;
-        }
-
-        CaptureActor->SetRootComponent(CaptureComponent);
-        CaptureComponent->TextureTarget = CaptureTarget;
-        CaptureComponent->CaptureSource = SCS_SceneColorSceneDepth;
-        CaptureComponent->bCaptureEveryFrame = false;
-        CaptureComponent->bCaptureOnMovement = false;
-        // Never persist SceneCapture ViewState for this backend.
-        CaptureComponent->bAlwaysPersistRenderingState = false;
-        CaptureComponent->MaxViewDistanceOverride = MaxTraceDistance;
-        CaptureComponent->ShowFlags.SetPathTracing(false);
-        // UE 5.4 USceneCaptureComponentCube does not expose per-component PostProcessSettings.
-        // The RGBA probe capture path relies on the HDR capture source and float target. PathTracing is deliberately off.
-        CaptureComponent->RegisterComponentWithWorld(World);
-
-        UE_LOG(LogTemp, Display, TEXT("MBGI Editor Probe Cube Capture RGBA: single shared cube RT, immediate readback per probe, resolution=%d, samples=1, PathTracing=off."), CaptureResolution);
-
-        const ECubeFace Faces[6] =
-        {
-            CubeFace_PosX,
-            CubeFace_NegX,
-            CubeFace_PosY,
-            CubeFace_NegY,
-            CubeFace_PosZ,
-            CubeFace_NegZ
-        };
-
-        bool bSuccess = true;
-        TArray<TArray<FFloat16Color>> FacePixelBuffers;
-        TArray<MBGIStaticDDGIBaker::FProbeRayDataSample> RayData;
-        RayData.Reserve(CaptureResolution * CaptureResolution * UE_ARRAY_COUNT(Faces));
-
-        if (RequestedSamplesPerProbe != SamplesPerProbe)
-        {
-            UE_LOG(LogTemp, Warning,
-                TEXT("MBGI Editor Probe Cube Capture RGBA: requested %d samples/probe, using %d sample/probe. PathTracing is hard-disabled for this D3D12 safe SceneCaptureCube backend."),
-                RequestedSamplesPerProbe,
-                SamplesPerProbe);
-        }
-
-        for (int32 WorkIndex = 0; WorkIndex < ProbeWorkItems.Num() && bSuccess; ++WorkIndex)
-        {
-            const MBGIStaticDDGIBaker::FProbeBakeWorkItem& WorkItem = ProbeWorkItems[WorkIndex];
-            MBGIStaticDDGIBaker::FBakeWorkStats& WorkStats = ProbeWorkStats[WorkItem.ProbeLinear];
-
-            RayData.Reset();
-            FacePixelBuffers.Reset();
-
-            CaptureActor->SetActorLocation(WorkItem.ProbeWorld);
-            CaptureComponent->SetWorldLocation(WorkItem.ProbeWorld);
-
-            // Do not start the next probe until this probe has finished capture, readback, and DDGI integration.
-            // SamplesPerProbe is intentionally 1 while persistent accumulation is disabled.
-            for (int32 SampleIndex = 0; SampleIndex < SamplesPerProbe; ++SampleIndex)
-            {
-                CaptureComponent->CaptureScene();
-                FlushRenderingCommands();
-            }
-
-            // Read the shared target before moving the capture actor to the next probe.
-            // The copied FacePixelBuffers own this probe's data after readback.
-            const bool bReadSucceeded = MBGIStaticDDGIBaker::ReadProbeCaptureCubeFaces(CaptureTarget, CaptureResolution, FacePixelBuffers);
-
-            if (!bReadSucceeded)
-            {
-                OutMessage = FText::FromString(FString::Printf(
-                    TEXT("Editor Probe Cube Capture failed: could not read cube faces for probe %d."),
-                    WorkItem.ProbeLinear));
-                bSuccess = false;
-                break;
-            }
-
-            for (int32 FaceIndex = 0; FaceIndex < UE_ARRAY_COUNT(Faces); ++FaceIndex)
-            {
-                const ECubeFace Face = Faces[FaceIndex];
-                const TArray<FFloat16Color>& FacePixels = FacePixelBuffers[FaceIndex];
-                const FVector FaceForward = MBGIStaticDDGIBaker::GetCubeFaceForward(Face);
-                for (int32 Y = 0; Y < CaptureResolution; ++Y)
-                {
-                    for (int32 X = 0; X < CaptureResolution; ++X)
-                    {
-                        const int32 PixelIndex = Y * CaptureResolution + X;
-                        const FLinearColor PixelColor(FacePixels[PixelIndex]);
-                        const FVector WorldDirection = MBGIStaticDDGIBaker::GetCubeFacePixelDirection(Face, X, Y, CaptureResolution);
-
-                        FLinearColor Radiance(PixelColor.R, PixelColor.G, PixelColor.B, 1.0f);
-                        Radiance *= RadianceScale;
-
-                        bool bFireflyClamped = false;
-                        Radiance = MBGIStaticDDGIBaker::ClampFireflyRadiance(Radiance, Settings->FireflyLuminanceClamp, bFireflyClamped);
-                        if (bFireflyClamped)
-                        {
-                            ++WorkStats.FireflyClampCount;
-                        }
-
-                        float DepthCm = PixelColor.A;
-                        const bool bValidDepth = FMath::IsFinite(DepthCm) && DepthCm > SMALL_NUMBER && DepthCm < MissDepthThreshold;
-                        bool bHit = bValidDepth;
-                        float DistanceCm = bHit ? DepthCm : MaxTraceDistance;
-
-                        if (bHit && Settings->bProbeCaptureCorrectViewDepthToRayDistance)
-                        {
-                            const float ViewDotRay = FMath::Max(0.001f, static_cast<float>(FVector::DotProduct(WorldDirection, FaceForward)));
-                            DistanceCm = DepthCm / ViewDotRay;
-                        }
-
-                        if (!FMath::IsFinite(DistanceCm) || DistanceCm <= 0.0f || DistanceCm >= MaxTraceDistance)
-                        {
-                            bHit = false;
-                            DistanceCm = MaxTraceDistance;
-                        }
-
-                        MBGIStaticDDGIBaker::FProbeRayDataSample Sample;
-                        Sample.WorldDirection = WorldDirection;
-                        Sample.Radiance = Radiance.GetClamped(0.0f, Settings->IrradianceClamp);
-                        const float NormalizedDistance = FMath::Clamp(DistanceCm / MaxTraceDistance, 0.0f, 1.0f);
-                        Sample.NormalizedDistance = NormalizedDistance;
-                        Sample.NormalizedDistanceSquared = NormalizedDistance * NormalizedDistance;
-                        Sample.HitRatio = bHit ? 1.0f : 0.0f;
-                        RayData.Add(Sample);
-
-                        ++WorkStats.IrradianceSampleCount;
-                        ++WorkStats.DistanceRayCount;
-                        if (bHit)
-                        {
-                            ++WorkStats.DistanceHitCount;
-                        }
-                    }
-                }
-            }
-
-            UpdateProbeFromRayData(WorkItem, RayData, WorkStats);
-        }
-
-        CaptureComponent->TextureTarget = nullptr;
-        CaptureComponent->UnregisterComponent();
-        CaptureActor->Destroy();
-        FlushRenderingCommands();
-
-        return bSuccess;
-    };
+    // SceneCaptureCube bake is handled only by FEditorProbeCubeCaptureTickBakeSession.
+    // The old blocking all-probes lambda was removed to avoid accidental one-frame capture loops.
 
     // Deprecated serialized GpuSceneCapture path remains removed. EditorProbeCubeCaptureRGBA is a new editor-only ray-data source.
 
@@ -2034,34 +2372,75 @@ bool FMovableBakedGIVolumeBaker::BakeState(UMovableBakedGIVolumeComponent* Compo
     if (Settings->BakeBackend == EMBGIDDGIBakeBackend::EditorDxrRayTracing)
     {
         FMBGIDDGIDxrBakeInput DxrInput;
+        DxrInput.World = World;
         DxrInput.ProbeCounts = Counts;
         DxrInput.VolumeLocalExtent = FVector3f(Asset->VolumeLocalExtent);
         DxrInput.LocalToWorld = FMatrix44f(ComponentTransform.ToMatrixWithScale());
+        {
+            // Same world->volume NDC the runtime uses, so multi-bounce samples the atlas identically.
+            const FMatrix W2V = Component->GetWorldToVolumeNDC();
+            DxrInput.WorldToVolumeRow0 = FVector4f((float)W2V.M[0][0], (float)W2V.M[1][0], (float)W2V.M[2][0], (float)W2V.M[3][0]);
+            DxrInput.WorldToVolumeRow1 = FVector4f((float)W2V.M[0][1], (float)W2V.M[1][1], (float)W2V.M[2][1], (float)W2V.M[3][1]);
+            DxrInput.WorldToVolumeRow2 = FVector4f((float)W2V.M[0][2], (float)W2V.M[1][2], (float)W2V.M[2][2], (float)W2V.M[3][2]);
+        }
         DxrInput.IrradianceAtlasSize = IrradianceAtlasSize;
         DxrInput.DistanceAtlasSize = DistanceAtlasSize;
         DxrInput.IrradianceOctSize = Asset->IrradianceOctSize;
         DxrInput.DistanceOctSize = Asset->DistanceOctSize;
         DxrInput.RaysPerProbe = FMath::Clamp(Settings->DxrRaysPerProbe, 64, 8192);
-        DxrInput.BounceCount = FMath::Clamp(Settings->DxrBounceCount, 1, 4);
+        DxrInput.BounceCount = FMath::Clamp(Settings->DxrBounceCount, 1, 16);
         DxrInput.RandomSeed = Settings->RandomSeed;
         DxrInput.MaxTraceDistanceCm = Settings->MaxTraceDistanceCm;
         DxrInput.IrradianceClamp = Settings->IrradianceClamp;
-        DxrInput.SkyColor = FVector3f(Settings->SkyColor.R, Settings->SkyColor.G, Settings->SkyColor.B);
-        DxrInput.GroundColor = FVector3f(Settings->GroundColor.R, Settings->GroundColor.G, Settings->GroundColor.B);
-        DxrInput.EnvironmentIntensity = Settings->EnvironmentIntensity;
-        DxrInput.DirectLightIntensityScale = Settings->DirectLightIntensityScale;
         DxrInput.bExcludeSkeletalMeshes = Settings->bExcludeSkeletalMeshesFromDxrBake;
+        DxrInput.SunShadowSoftnessRadians = FMath::DegreesToRadians(FMath::Max(0.0f, Settings->DxrSunShadowSoftnessDegrees));
+        DxrInput.AmbientOcclusionDistanceCm = FMath::Max(1.0f, Settings->DxrAmbientOcclusionDistanceCm);
+        DxrInput.AmbientOcclusionStrength = FMath::Clamp(Settings->DxrAmbientOcclusionStrength, 0.0f, 1.0f);
+        DxrInput.bProbeRelocation = Settings->bDxrProbeRelocation;
+        DxrInput.ProbeRelocationDistanceCm = FMath::Max(1.0f, Settings->DxrProbeRelocationDistanceCm);
 
-        for (const MBGIStaticDDGIBaker::FStaticBakeLightSample& Light : BakeContext.Lights)
+        // Flatten every scene material to an average base colour + emissive (editor-only MaterialBaking); the
+        // runtime gather looks each instance's material up here for the coloured bounce + emissive light.
+        // The diffuse boost is applied here so the propagation albedo is lively even for dark real materials.
+        MBGIStaticDDGIBaker::BuildMaterialColorMaps(World, Settings->DxrDiffuseBoost, Settings->DxrColorSelfEmission, DxrInput.MaterialAlbedo, DxrInput.MaterialEmissive);
+
+        // Sky material -> equirectangular environment texture (I2). A material can't be evaluated per-ray in
+        // the bake shaders, so render it once here; probe rays that miss all geometry then sample it as sky
+        // radiance (directional, occlusion-aware, bounced). The real sky replaces the analytic hemisphere ambient.
+        UE_LOG(LogTemp, Display, TEXT("MBGI DXR sky check: bUseSkyMaterial=%d SkyMaterial=%s"),
+            (Component && Component->bUseSkyMaterial) ? 1 : 0,
+            (Component && Component->SkyMaterial) ? *Component->SkyMaterial->GetName() : TEXT("<none>"));
+        if (Component && Component->bUseSkyMaterial && !Component->SkyMaterial)
         {
-            if (Light.Type == MBGIStaticDDGIBaker::EStaticBakeLightType::Directional)
-            {
-                const FVector Dir = Light.DirectionToLight.GetSafeNormal(SMALL_NUMBER, FVector::UpVector);
-                DxrInput.DirectionalLightDirection = FVector3f(Dir);
-                DxrInput.DirectionalLightColor = FVector3f(Light.Color.R, Light.Color.G, Light.Color.B) * FMath::Max(0.0f, Light.Intensity);
-                break;
-            }
+            UE_LOG(LogTemp, Warning, TEXT("MBGI DXR sky: 'Use Sky Material' is ON but no Sky Material is assigned - baking with no material sky."));
         }
+
+        TStrongObjectPtr<UTextureRenderTarget2D> SkyEnvRT;
+        if (Component && Component->bUseSkyMaterial && Component->SkyMaterial)
+        {
+            UTextureRenderTarget2D* RT = NewObject<UTextureRenderTarget2D>(GetTransientPackage());
+            RT->RenderTargetFormat = RTF_RGBA16f; // HDR sky radiance
+            RT->bForceLinearGamma = true;
+            RT->ClearColor = FLinearColor::Black;
+            RT->InitAutoFormat(1024, 512);        // equirect 2:1 (UV = lat/long)
+            RT->UpdateResourceImmediate(true);
+            SkyEnvRT.Reset(RT);
+
+            UKismetRenderingLibrary::DrawMaterialToRenderTarget(World, RT, Component->SkyMaterial);
+            FlushRenderingCommands();
+
+            if (FTextureRenderTargetResource* RTRes = RT->GameThread_GetRenderTargetResource())
+            {
+                DxrInput.SkyEnvironmentTexture = RTRes->TextureRHI;
+            }
+            DxrInput.EnvironmentIntensity = 0.0f;
+            UE_LOG(LogTemp, Display, TEXT("MBGI DXR sky: rendered SkyMaterial '%s' to a 1024x512 equirect env texture (analytic ambient disabled)."),
+                *Component->SkyMaterial->GetName());
+        }
+
+        // The DXR bake gathers its own scene lights directly (not via the deprecated CPU light collector)
+        // and uses ray-traced shadows. The analytic sky/ground/albedo terms are internal scaffolding
+        // (FMBGIDDGIDxrBakeInput defaults) until a real SkyLight and real material albedo land.
 
         FMBGIDDGIDxrBakeOutput DxrOutput;
         FText DxrError;
@@ -2082,6 +2461,7 @@ bool FMovableBakedGIVolumeBaker::BakeState(UMovableBakedGIVolumeComponent* Compo
 
         State->IrradianceData = MoveTemp(DxrOutput.IrradianceData);
         State->DistanceData = MoveTemp(DxrOutput.DistanceData);
+        State->ProbeOffsetData = MoveTemp(DxrOutput.ProbeOffsetData);
 
         for (int32 ProbeLinear = 0; ProbeLinear < ProbeCount; ++ProbeLinear)
         {
@@ -2150,6 +2530,7 @@ bool FMovableBakedGIVolumeBaker::BakeState(UMovableBakedGIVolumeComponent* Compo
     State->BakeGuid = FGuid::NewGuid();
     State->BakeTime = FDateTime::UtcNow();
     State->BakedVolumeTransform = Component->GetComponentTransform();
+    State->BakedProbeCounts = Asset->ProbeCounts;
     State->RaysPerProbe = Settings->BakeBackend == EMBGIDDGIBakeBackend::EditorDxrRayTracing
         ? Settings->DxrRaysPerProbe
         : (Settings->BakeBackend == EMBGIDDGIBakeBackend::EditorProbeCubeCaptureRGBA

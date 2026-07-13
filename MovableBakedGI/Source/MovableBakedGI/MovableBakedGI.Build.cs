@@ -1,4 +1,3 @@
-using System.IO;
 using UnrealBuildTool;
 
 public class MovableBakedGI : ModuleRules
@@ -14,19 +13,17 @@ public class MovableBakedGI : ModuleRules
             "Engine"
         });
 
+        // Renderer is depended on for the public SceneViewExtension hook and the (Internal, but
+        // binary-engine-shipped) FPostProcessingInputs / scene-texture uniform buffer. Depending on
+        // Renderer automatically exposes its Public and Internal include folders, so no manual
+        // PrivateIncludePaths into Renderer/Private or Renderer/Internal are needed. The runtime
+        // module must never include Renderer/Private headers (they are absent from binary engines).
         PrivateDependencyModuleNames.AddRange(new[]
         {
             "Projects",
             "RenderCore",
             "RHI",
             "Renderer"
-        });
-
-        string RendererPath = Path.Combine(EngineDirectory, "Source/Runtime/Renderer");
-        PrivateIncludePaths.AddRange(new[]
-        {
-            Path.Combine(RendererPath, "Private"),
-            Path.Combine(RendererPath, "Internal")
         });
     }
 }

@@ -2,12 +2,13 @@
 
 #include "CoreMinimal.h"
 #include "RHIResources.h"
+#include "SceneViewExtension.h"
 
-class FScene;
+class FSceneView;
+class FSceneViewFamily;
 class FSceneInterface;
-class FViewInfo;
 class FRDGBuilder;
-class FGlobalIlluminationPluginResources;
+struct FPostProcessingInputs;
 
 struct FMBGIStaticDDGIUploadPayload
 {
@@ -18,6 +19,8 @@ struct FMBGIStaticDDGIUploadPayload
     TArray<uint8> DistanceA;
     TArray<uint8> IrradianceB;
     TArray<uint8> DistanceB;
+    TArray<uint8> ProbeOffsetData; // one RGBA16F texel per probe (xyz world offset cm, w active); empty = grid
+    int32 ProbeCount = 0;          // number of probes = width of the offset texture
 };
 
 struct FMBGIStaticDDGIRenderState
@@ -31,6 +34,8 @@ struct FMBGIStaticDDGIRenderState
     FTextureRHIRef DistanceA;
     FTextureRHIRef IrradianceB;
     FTextureRHIRef DistanceB;
+    FTextureRHIRef RuntimeSkyTexture; // equirect sky (from SkyMaterial) for the outside-volume fill; null = flat
+    FTextureRHIRef ProbeOffsetTexture; // per-probe relocation (probeCount x 1 RGBA16F); null = probes on grid
 
     FIntVector ProbeCounts = FIntVector(1, 1, 1);
     FIntPoint IrradianceAtlasSize = FIntPoint(1, 1);
@@ -41,11 +46,37 @@ struct FMBGIStaticDDGIRenderState
 
     FVector4f Params = FVector4f(1.0f, 1.0f, 0.0f, 0.0f); // x=intensity, y=normal bias cm, z=view bias cm, w=has B
     FVector4f BlendParams = FVector4f(0.0f, 0.0f, 0.0f, 0.0f); // x=blend alpha, y=debug mode, z=has A, w=reserved
+    FVector4f SkyLightParams = FVector4f(0.0f, 0.0f, 0.0f, 0.0f); // xyz=sky colour (linear), w=sky fill intensity scale
+    float SkyExcludeFromBox = 0.0f; // 0..1: how much the sky fill fades out inside the volume
     FVector4f WorldToVolumeRow0 = FVector4f(1.0f, 0.0f, 0.0f, 0.0f);
     FVector4f WorldToVolumeRow1 = FVector4f(0.0f, 1.0f, 0.0f, 0.0f);
     FVector4f WorldToVolumeRow2 = FVector4f(0.0f, 0.0f, 1.0f, 0.0f);
 };
 
+/**
+ * Self-contained runtime injection point. This SceneViewExtension composites prebaked Static
+ * DDGI into HDR SceneColor at PrePostProcessPass_RenderThread, reading GBufferA (normal),
+ * GBufferC (base color) and SceneDepth from the public FPostProcessingInputs scene-texture
+ * uniform buffer. It uses only Public/Internal engine headers, so the runtime module builds
+ * against a binary engine (no Renderer/Private, no FGlobalIlluminationPluginDelegates).
+ */
+class FMovableBakedGISceneViewExtension final : public FSceneViewExtensionBase
+{
+public:
+    explicit FMovableBakedGISceneViewExtension(const FAutoRegister& AutoRegister);
+
+    //~ FSceneViewExtensionBase (game-thread setup hooks are unused; we only inject on the render thread)
+    virtual void SetupViewFamily(FSceneViewFamily& InViewFamily) override {}
+    virtual void SetupView(FSceneViewFamily& InViewFamily, FSceneView& InView) override {}
+    virtual void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override {}
+    virtual void PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessingInputs& Inputs) override;
+};
+
+/**
+ * Owns the SceneViewExtension lifetime and the render-thread volume-state store. The static
+ * *_RenderThread entry points are the contract used by AMovableBakedGIVolumeComponent to push
+ * baked probe atlases to the GPU; they are independent of the injection mechanism.
+ */
 class FMovableBakedGIRenderer
 {
 public:
@@ -60,12 +91,5 @@ public:
     static void ClearVolumeStates_RenderThread();
 
 private:
-    static void RenderDiffuseIndirectLight(
-        const FScene& Scene,
-        const FViewInfo& View,
-        FRDGBuilder& GraphBuilder,
-        FGlobalIlluminationPluginResources& Resources);
-
-private:
-    FDelegateHandle RenderDiffuseIndirectLightHandle;
+    TSharedPtr<FMovableBakedGISceneViewExtension, ESPMode::ThreadSafe> SceneViewExtension;
 };
