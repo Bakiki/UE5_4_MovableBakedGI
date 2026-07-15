@@ -1,0 +1,24 @@
+{
+    "Version": "1.2",
+    "Data": {
+        "Source": "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgieditor\\private\\mbgivolumecomponentvisualizer.cpp",
+        "ProvidedModule": "",
+        "PCH": "e:\\projekte\\vrproject\\baker\\intermediate\\build\\win64\\x64\\bakereditor\\development\\unrealed\\sharedpch.unrealed.project.valapi.cpp20.h.pch",
+        "Includes": [
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\x64\\unrealeditor\\development\\movablebakedgieditor\\definitions.movablebakedgieditor.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgieditor\\private\\mbgivolumecomponentvisualizer.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\editor\\unrealed\\public\\componentvisualizer.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\public\\elements\\framework\\engineelementslibrary.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\engineelementslibrary.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\unrealed\\uht\\componentvisualizer.generated.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\mbgistaticddgiasset.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\mbgistaticddgiasset.generated.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\movablebakedgivolumeactor.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\movablebakedgivolumeactor.generated.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\movablebakedgivolumecomponent.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\movablebakedgivolumecomponent.generated.h"
+        ],
+        "ImportedModules": [],
+        "ImportedHeaderUnits": []
+    }
+}

@@ -1,0 +1,11 @@
+{
+	"RemapUnityFiles": 
+	{
+		"Module.MovableBakedGIEditor.cpp.obj": [
+			"MBGIVolumeComponentVisualizer.cpp.obj",
+			"MovableBakedGIEditor.cpp.obj",
+			"MovableBakedGIVolumeBaker.cpp.obj",
+			"MovableBakedGIVolumeComponentCustomization.cpp.obj"
+		]
+	}
+}

@@ -1,0 +1,15 @@
+{
+    "Version": "1.2",
+    "Data": {
+        "Source": "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\private\\mbgiddgibakesettings.cpp",
+        "ProvidedModule": "",
+        "PCH": "e:\\projekte\\vrproject\\baker\\intermediate\\build\\win64\\x64\\bakereditor\\development\\unrealed\\sharedpch.unrealed.project.valapi.cpp20.h.pch",
+        "Includes": [
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\x64\\unrealeditor\\development\\movablebakedgi\\definitions.movablebakedgi.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\mbgiddgibakesettings.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\mbgiddgibakesettings.generated.h"
+        ],
+        "ImportedModules": [],
+        "ImportedHeaderUnits": []
+    }
+}

@@ -1,0 +1,30 @@
+{
+    "Version": "1.2",
+    "Data": {
+        "Source": "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\private\\movablebakedgivolumecomponent.cpp",
+        "ProvidedModule": "",
+        "PCH": "e:\\projekte\\vrproject\\baker\\intermediate\\build\\win64\\x64\\bakereditor\\development\\unrealed\\sharedpch.unrealed.project.valapi.cpp20.h.pch",
+        "Includes": [
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\x64\\unrealeditor\\development\\movablebakedgi\\definitions.movablebakedgi.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\movablebakedgivolumecomponent.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\movablebakedgivolumecomponent.generated.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\mbgistaticddgiasset.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\mbgistaticddgiasset.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\public\\dynamicmeshbuilder.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\private\\movablebakedgirenderer.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\public\\sceneviewextension.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\public\\sceneviewextensioncontext.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\sceneviewextensioncontext.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\public\\scenetexturesconfig.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rendercore\\public\\gbufferinfo.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\classes\\engine\\texturerendertarget2d.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\classes\\engine\\texturerendertarget.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\texturerendertarget.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\texturerendertarget2d.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\classes\\kismet\\kismetrenderinglibrary.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\kismetrenderinglibrary.generated.h"
+        ],
+        "ImportedModules": [],
+        "ImportedHeaderUnits": []
+    }
+}

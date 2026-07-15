@@ -1,0 +1,237 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+
+// GPU impostor probe visualization. Mirrors UE's Volumetric Lightmap visualizer
+// (VisualizeVolumetricLightmap.usf): one camera-facing billboard per probe is generated in the vertex
+// shader from SV_VertexID/SV_InstanceID (no vertex/index buffer at all), then the pixel shader
+// ray-sphere intersects the quad and shades the hit from the octahedral irradiance atlas. This costs
+// ~zero CPU per frame and a single instanced draw for every probe - unlike the old CPU scene proxy that
+// rebuilt a tessellated UV-sphere per probe (hundreds of verts each) every frame on the render thread.
+//
+// All view/camera data is fed from the CPU as loose params (no View uniform buffer, no LWC/DF hacks),
+// matching how the composite pass passes MBGI_ClipToWorld. Row-vector convention: clip = mul(worldPos, M).
+
+#include "/Engine/Private/Common.ush"
+
+float4x4 MBGIDbg_WorldToClip;
+float4 MBGIDbg_CameraAndProjScaleX;   // xyz = world camera origin, w = projection X scale (ViewToClip[0][0])
+float4 MBGIDbg_ViewRight;             // xyz = world-space camera right
+float4 MBGIDbg_ViewUp;                // xyz = world-space camera up
+
+float4 MBGIDbg_GridWorldOrigin;       // world pos of probe (0,0,0)
+float4 MBGIDbg_GridWorldAxisX;        // world vector spanning the full grid along local X
+float4 MBGIDbg_GridWorldAxisY;
+float4 MBGIDbg_GridWorldAxisZ;
+float4 MBGIDbg_ProbeCounts;           // xyz = counts, w = total probe count
+
+float4 MBGIDbg_DrawParams;            // x = radius cm, y = stride, z = maxDrawDistCm (0 = infinite), w = debug mode
+float4 MBGIDbg_DisplayParams;         // x = exposure, y = tonemap (0/1), z = preExposure, w = minScreenFraction
+
+Texture2D MBGIDbg_ProbeOffsetTexture; // per-probe relocation: xyz = world offset (cm), w = active; probeCount x 1
+int MBGIDbg_HasProbeOffsets;
+
+Texture2D MBGIDbg_IrradianceAtlas;
+float4 MBGIDbg_IrradianceAtlasInfo;   // width, height, tileOuter, octSize
+Texture2D MBGIDbg_DistanceAtlas;
+float4 MBGIDbg_DistanceAtlasInfo;
+SamplerState MBGIDbg_AtlasSampler;
+
+float4 MBGIDbg_WorldToVolumeRow0;     // world normal -> volume local, for the atlas octahedral lookup
+float4 MBGIDbg_WorldToVolumeRow1;
+float4 MBGIDbg_WorldToVolumeRow2;
+
+struct FProbeDebugVSToPS
+{
+    nointerpolation float4 SphereCenterAndRadius : TEXCOORD0; // xyz world center, w radius
+    nointerpolation int    ProbeLinearIndex      : TEXCOORD1;
+    float3 VertexWorldPos : TEXCOORD2;
+};
+
+float3 MBGIDbg_WorldNormalToLocal(float3 WorldNormal)
+{
+    float4 N = float4(WorldNormal, 0.0);
+    float3 L = float3(dot(N, MBGIDbg_WorldToVolumeRow0), dot(N, MBGIDbg_WorldToVolumeRow1), dot(N, MBGIDbg_WorldToVolumeRow2));
+    float Len2 = dot(L, L);
+    return Len2 > 1e-6 ? L * rsqrt(Len2) : float3(0.0, 0.0, 1.0);
+}
+
+float2 MBGIDbg_OctaEncode(float3 N)
+{
+    N /= max(abs(N.x) + abs(N.y) + abs(N.z), 1e-6);
+    if (N.z < 0.0)
+    {
+        float2 S = float2(N.x >= 0.0 ? 1.0 : -1.0, N.y >= 0.0 ? 1.0 : -1.0);
+        N.xy = (1.0 - abs(N.yx)) * S;
+    }
+    return N.xy * 0.5 + 0.5;
+}
+
+// Matches MBGI_ProbeTileUV in MovableBakedGIPlugin.usf, but takes a precomputed linear probe index.
+float2 MBGIDbg_ProbeTileUV(int LinearIndex, float3 Direction, float4 AtlasInfo)
+{
+    float AtlasWidth = max(AtlasInfo.x, 1.0);
+    float AtlasHeight = max(AtlasInfo.y, 1.0);
+    float TileOuter = max(AtlasInfo.z, 1.0);
+    float OctSize = max(AtlasInfo.w, 1.0);
+    float TilesPerRow = max(floor(AtlasWidth / TileOuter), 1.0);
+    float TileX = fmod((float)LinearIndex, TilesPerRow);
+    float TileY = floor((float)LinearIndex / TilesPerRow);
+    float2 OctUV = MBGIDbg_OctaEncode(Direction);
+    float2 InnerPixel = 1.0 + OctUV * max(OctSize - 1.0, 1.0);
+    float2 Pixel = float2(TileX, TileY) * TileOuter + InnerPixel + 0.5;
+    return Pixel / float2(AtlasWidth, AtlasHeight);
+}
+
+// Nearest ray-sphere hit distance in x (negative if no hit / behind the ray).
+float2 MBGIDbg_RayIntersectSphere(float3 RayOrigin, float3 RayDir, float4 Sphere)
+{
+    float3 L = RayOrigin - Sphere.xyz;
+    float A = dot(RayDir, RayDir);
+    float B = 2.0 * dot(L, RayDir);
+    float C = dot(L, L) - Sphere.w * Sphere.w;
+    float Disc = B * B - 4.0 * A * C;
+    if (Disc < 0.0)
+    {
+        return float2(-1.0, -1.0);
+    }
+    float S = sqrt(Disc);
+    float InvA2 = 0.5 / max(A, 1e-8);
+    return float2((-B - S) * InvA2, (-B + S) * InvA2);
+}
+
+static const float2 MBGIDbg_QuadCorners[6] =
+{
+    float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0),
+    float2(-1.0,  1.0), float2(1.0, -1.0), float2( 1.0, 1.0)
+};
+
+void MovableBakedGIProbeDebugVS(
+    uint VertexId : SV_VertexID,
+    uint InstanceId : SV_InstanceID,
+    out FProbeDebugVSToPS Output,
+    out float4 OutPosition : SV_POSITION)
+{
+    // Degenerate (culled) defaults; overwritten for a resident, in-range, active probe.
+    Output.SphereCenterAndRadius = float4(0.0, 0.0, 0.0, 0.0);
+    Output.ProbeLinearIndex = 0;
+    Output.VertexWorldPos = float3(0.0, 0.0, 0.0);
+    OutPosition = float4(0.0, 0.0, 0.0, 0.0);
+
+    uint3 Counts = uint3(max(MBGIDbg_ProbeCounts.xyz, float3(1.0, 1.0, 1.0)));
+    uint TotalProbes = (uint)max(MBGIDbg_ProbeCounts.w, 1.0);
+    uint Stride = (uint)max(MBGIDbg_DrawParams.y, 1.0);
+    uint ProbeLinear = InstanceId * Stride;
+    if (ProbeLinear >= TotalProbes)
+    {
+        return;
+    }
+
+    uint3 PI = uint3(
+        ProbeLinear % Counts.x,
+        (ProbeLinear / Counts.x) % Counts.y,
+        ProbeLinear / (Counts.x * Counts.y));
+
+    float3 Alpha = float3(
+        Counts.x > 1u ? (float)PI.x / (float)(Counts.x - 1u) : 0.5,
+        Counts.y > 1u ? (float)PI.y / (float)(Counts.y - 1u) : 0.5,
+        Counts.z > 1u ? (float)PI.z / (float)(Counts.z - 1u) : 0.5);
+
+    float3 Center = MBGIDbg_GridWorldOrigin.xyz
+        + Alpha.x * MBGIDbg_GridWorldAxisX.xyz
+        + Alpha.y * MBGIDbg_GridWorldAxisY.xyz
+        + Alpha.z * MBGIDbg_GridWorldAxisZ.xyz;
+
+    if (MBGIDbg_HasProbeOffsets != 0)
+    {
+        float4 Offset = MBGIDbg_ProbeOffsetTexture.Load(int3((int)ProbeLinear, 0, 0));
+        Center += Offset.xyz; // world cm; matches the relocation the runtime composite applies
+        if (Offset.w < 0.5)
+        {
+            return; // inactive (buried) probe - drop it, exactly like the runtime sampler
+        }
+    }
+
+    float3 CamPos = MBGIDbg_CameraAndProjScaleX.xyz;
+    float DistToCam = length(Center - CamPos);
+    float MaxDist = MBGIDbg_DrawParams.z;
+    if (MaxDist > 0.0 && DistToCam > MaxDist)
+    {
+        return;
+    }
+
+    float Radius = max(MBGIDbg_DrawParams.x, 0.1);
+    // Keep a minimum on-screen size so distant probes stay visible instead of aliasing away.
+    float MinScreenFraction = MBGIDbg_DisplayParams.w;
+    if (MinScreenFraction > 0.0)
+    {
+        float ProjScaleX = max(MBGIDbg_CameraAndProjScaleX.w, 1e-4);
+        float SizeOnScreen = Radius * ProjScaleX / max(DistToCam, 1.0);
+        SizeOnScreen = max(SizeOnScreen, MinScreenFraction);
+        Radius = SizeOnScreen * max(DistToCam, 1.0) / ProjScaleX;
+    }
+
+    float2 Corner = MBGIDbg_QuadCorners[VertexId % 6u];
+    float2 Scaled = Corner * Radius * 1.41421356; // sqrt(2): the quad must cover the sphere silhouette
+    float3 VPos = Center + Scaled.x * MBGIDbg_ViewRight.xyz + Scaled.y * MBGIDbg_ViewUp.xyz;
+
+    Output.SphereCenterAndRadius = float4(Center, Radius);
+    Output.ProbeLinearIndex = (int)ProbeLinear;
+    Output.VertexWorldPos = VPos;
+    OutPosition = mul(float4(VPos, 1.0), MBGIDbg_WorldToClip);
+}
+
+float3 MBGIDbg_ApplyDisplay(float3 Color)
+{
+    Color = max(Color, 0.0) * max(MBGIDbg_DisplayParams.x, 0.0); // exposure
+    if (MBGIDbg_DisplayParams.y > 0.5)
+    {
+        Color = Color / (Color + 1.0); // simple Reinhard so bright probes stay on-screen
+    }
+    Color *= max(MBGIDbg_DisplayParams.z, 0.0); // pre-exposure to sit correctly in HDR SceneColor
+    return Color;
+}
+
+void MovableBakedGIProbeDebugPS(
+    FProbeDebugVSToPS Input,
+    out float4 OutColor : SV_Target0)
+{
+    float3 CamPos = MBGIDbg_CameraAndProjScaleX.xyz;
+    float3 RayDir = Input.VertexWorldPos - CamPos;
+    float2 Hit = MBGIDbg_RayIntersectSphere(CamPos, RayDir, Input.SphereCenterAndRadius);
+    clip(Hit.x); // discard fragments outside the sphere silhouette -> a round sphere from a flat quad
+
+    float3 HitPos = CamPos + Hit.x * RayDir;
+    float3 WorldNormal = normalize(HitPos - Input.SphereCenterAndRadius.xyz);
+    float3 LocalNormal = MBGIDbg_WorldNormalToLocal(WorldNormal);
+
+    int Mode = (int)(MBGIDbg_DrawParams.w + 0.5);
+    float3 Color;
+    if (Mode == 2)
+    {
+        // Hit ratio (distance atlas .b) as grayscale.
+        float HitRatio = MBGIDbg_DistanceAtlas.SampleLevel(MBGIDbg_AtlasSampler,
+            MBGIDbg_ProbeTileUV(Input.ProbeLinearIndex, LocalNormal, MBGIDbg_DistanceAtlasInfo), 0).b;
+        Color = float3(HitRatio, HitRatio, HitRatio);
+    }
+    else if (Mode == 3)
+    {
+        // Normalized mean distance (distance atlas .r) as grayscale.
+        float MeanN = MBGIDbg_DistanceAtlas.SampleLevel(MBGIDbg_AtlasSampler,
+            MBGIDbg_ProbeTileUV(Input.ProbeLinearIndex, LocalNormal, MBGIDbg_DistanceAtlasInfo), 0).r;
+        Color = float3(MeanN, MeanN, MeanN);
+    }
+    else
+    {
+        // Real directional baked irradiance, sampled by the impostor's surface normal.
+        float3 Irr = MBGIDbg_IrradianceAtlas.SampleLevel(MBGIDbg_AtlasSampler,
+            MBGIDbg_ProbeTileUV(Input.ProbeLinearIndex, LocalNormal, MBGIDbg_IrradianceAtlasInfo), 0).rgb;
+        Color = MBGIDbg_ApplyDisplay(Irr);
+    }
+
+    // Very subtle view-facing terminator so the sphere reads as 3D. Kept gentle (0.9..1.0) because the
+    // round silhouette and the directional irradiance already vary across the surface - the old CPU proxy
+    // drew flat colours, so a strong NdotV falloff here just made the probes look too dark by comparison.
+    float NdotV = saturate(dot(WorldNormal, normalize(CamPos - HitPos)));
+    Color *= lerp(0.9, 1.0, NdotV);
+
+    OutColor = float4(Color, 1.0);
+}

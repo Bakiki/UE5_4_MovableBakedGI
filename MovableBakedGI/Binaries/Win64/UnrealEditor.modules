@@ -1,0 +1,8 @@
+{
+	"BuildId": "33043543",
+	"Modules": 
+	{
+		"MovableBakedGI": "UnrealEditor-MovableBakedGI.dll",
+		"MovableBakedGIEditor": "UnrealEditor-MovableBakedGIEditor.dll"
+	}
+}

@@ -1,0 +1,24 @@
+{
+    "FileVersion": 3,
+    "Version": 49,
+    "VersionName": "1.1.0",
+    "FriendlyName": "Movable Baked GI",
+    "Description": "Self-contained UE 5.4 prebaked Static DDGI (Dynamic Diffuse Global Illumination) for VR. Probes are baked offline with hardware ray tracing into a DataAsset; at runtime a SceneViewExtension uploads the probe atlases once and composites diffuse indirect light into SceneColor. No runtime ray tracing, no per-frame probe updates, no engine-source modification. Optional BC6H/BC7 atlas compression and half-resolution GI for VR frame-time headroom. Deferred renderer (SM5 / PC-VR).",
+    "Category": "Rendering",
+    "CreatedBy": "Alexander Deister",
+    "Modules": [
+        {
+            "Name": "MovableBakedGI",
+            "Type": "Runtime",
+            "LoadingPhase": "PostConfigInit"
+        },
+        {
+            "Name": "MovableBakedGIEditor",
+            "Type": "Editor",
+            "LoadingPhase": "PostEngineInit"
+        }
+    ],
+    "EngineVersion": "5.4.0",
+    "SupportedTargetPlatforms": [ "Win64" ],
+    "CanContainContent": true
+}

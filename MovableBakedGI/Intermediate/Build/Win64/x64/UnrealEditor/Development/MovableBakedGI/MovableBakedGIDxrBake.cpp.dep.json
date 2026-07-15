@@ -1,0 +1,33 @@
+{
+    "Version": "1.2",
+    "Data": {
+        "Source": "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\private\\movablebakedgidxrbake.cpp",
+        "ProvidedModule": "",
+        "PCH": "e:\\projekte\\vrproject\\baker\\intermediate\\build\\win64\\x64\\bakereditor\\development\\unrealed\\sharedpch.unrealed.project.valapi.cpp20.h.pch",
+        "Includes": [
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\x64\\unrealeditor\\development\\movablebakedgi\\definitions.movablebakedgi.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\movablebakedgidxrbake.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\classes\\components\\directionallightcomponent.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\classes\\components\\lightcomponent.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\classes\\components\\lightcomponentbase.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\lightcomponentbase.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\lightcomponent.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\intermediate\\build\\win64\\unrealeditor\\inc\\engine\\uht\\directionallightcomponent.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rhi\\public\\datadrivenshaderplatforminfo.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\engine\\public\\engineutils.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\source\\movablebakedgi\\public\\mbgistaticddgiasset.h",
+            "e:\\projekte\\vrproject\\baker\\plugins\\movablebakedgi\\intermediate\\build\\win64\\unrealeditor\\inc\\movablebakedgi\\uht\\mbgistaticddgiasset.generated.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\renderer\\public\\raytracinginstancebufferutil.h",
+            "e:\\ue5\\ue_5.4\\engine\\shaders\\shared\\raytracingpayloadtype.h",
+            "e:\\ue5\\ue_5.4\\engine\\shaders\\shared\\hlslstaticassert.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rendercore\\public\\shaderparameterstruct.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rendercore\\public\\rendergraphresources.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rhi\\public\\rhitransientresourceallocator.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rendercore\\public\\rendergraphparameter.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rendercore\\public\\rendergraphtexturesubresource.h",
+            "e:\\ue5\\ue_5.4\\engine\\source\\runtime\\rendercore\\public\\rendergraphresources.inl"
+        ],
+        "ImportedModules": [],
+        "ImportedHeaderUnits": []
+    }
+}
